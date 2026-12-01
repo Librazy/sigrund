@@ -963,10 +963,10 @@ impl ProcessReview {
                 "Experimental execution; final-child checkpoint required"
             } else { "Private namespace review; execution is disabled" },
             "workload_lsm_transition": if self.constraints.is_admin() {
-                if self.constraints.workload().is_some() {
-                    "explicit enforcing SELinux workload; root policy grants full host administration"
-                } else {
-                    "host workload transition when packaged producer is active; otherwise ambient LSM policy"
+                match self.constraints.execution_workload() {
+                    Some(crate::workload::Workload::Root) => "explicit enforcing SELinux workload; root policy grants full host administration",
+                    Some(_) => "required transition to the exact enforcing SELinux context in security_constraints",
+                    None => "host workload transition when packaged producer is active; otherwise ambient LSM policy",
                 }
             } else if self.constraints.schema == "sigrund.constraints.namespace-experimental.v1" {
                 "none requested; ambient LSM policy still applies"
