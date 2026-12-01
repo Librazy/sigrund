@@ -1257,6 +1257,28 @@ impl ReviewPages {
                 let _ = writeln!(access, "{label}: {}", display_value(value));
             }
         }
+        if let Some(value) = review.constraints.get("custom_domain") {
+            access.push_str("\nRegistered custom SELinux domain\n");
+            access.push_str("! Administrator declaration; not a verified permission summary\n");
+            if let Ok(domain) =
+                serde_json::from_value::<sigrund_core::workload::RegisteredDomain>(value.clone())
+                && let Ok(registration_sha256) = domain.sha256()
+            {
+                let _ = writeln!(access, "Registration ID: {}", quote(&domain.id));
+                let _ = writeln!(access, "SELinux context: {}", quote(&domain.context));
+                let _ = writeln!(access, "Enforcing: {}", domain.enforcing);
+                let _ = writeln!(access, "Policy change: {}", quote(&domain.policy_change));
+                let _ = writeln!(
+                    access,
+                    "Registration SHA256: {}",
+                    quote(&registration_sha256)
+                );
+                let _ = writeln!(access, "Policy SHA256: {}", quote(&domain.policy_sha256));
+                let _ = writeln!(access, "Declaration: {}", quote(&domain.summary));
+            } else {
+                let _ = writeln!(access, "Descriptor: {}", display_value(value));
+            }
+        }
         let _ = writeln!(
             access,
             "\nStdin {}\nTerminal {}\nUmask {:03o}",
@@ -1608,6 +1630,73 @@ mod tests {
             );
             assert!(confirmation.contains("Type yes + Enter"));
             assert!(!confirmation.contains("FULL HOST ROOT AUTHORITY"));
+        }
+    }
+
+    #[test]
+    fn custom_selinux_domain_details_appear_on_access_page_for_host_and_namespace() {
+        use sigrund_core::{
+            host::Record,
+            namespace::{Constraints as NamespaceConstraints, Contract},
+            workload::RegisteredDomain,
+        };
+        let domain = RegisteredDomain {
+            schema: "sigrund.selinux-domain.v1".into(),
+            id: "acme-backup".into(),
+            context: "system_u:system_r:acme_backup_job_t:s0".into(),
+            summary: "Read labeled backup sources and write labeled archives".into(),
+            enforcing: true,
+            policy_change: "detect_and_terminate".into(),
+            policy_sha256: "a".repeat(64),
+        };
+        let registration_sha256 = domain.sha256().unwrap();
+
+        let mut host = sigrund_core::host::Constraints::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/v3-host/constraints.json"
+        ))
+        .unwrap();
+        host.schema = "sigrund.host-custom-domain.v1".into();
+        host.profile_id = "host-acme-backup-v1".into();
+        host.lsm = "selinux_workload_required".into();
+        host.verify_exec_stop = true;
+        host.custom_domain = Some(domain.clone());
+        host.validate().unwrap();
+
+        let mut namespace = NamespaceConstraints::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/namespace/admin-constraints.json"
+        ))
+        .unwrap();
+        namespace.schema = "sigrund.constraints.namespace-custom-domain.v1".into();
+        namespace.profile_id = "namespace-acme-backup-v1".into();
+        namespace.selinux.context = domain.context.clone();
+        namespace.selinux.enforcing = true;
+        namespace.selinux.policy_change = "detect_and_terminate".into();
+        namespace.custom_domain = Some(domain.clone());
+        namespace.validate().unwrap();
+
+        for (target, constraints) in [
+            (ReviewTarget::Host, serde_json::to_value(host).unwrap()),
+            (
+                ReviewTarget::from(&namespace),
+                serde_json::to_value(namespace).unwrap(),
+            ),
+        ] {
+            let mut review = fixture_review(|_| {});
+            review.target = target;
+            review.constraints = constraints;
+            let pages = ReviewPages::new(&review);
+            let access = &pages.pages[3];
+            assert!(access.contains("Registered custom SELinux domain"));
+            assert!(
+                access.contains("! Administrator declaration; not a verified permission summary")
+            );
+            assert!(access.contains("Registration ID: \"acme-backup\""));
+            assert!(access.contains("SELinux context: \"system_u:system_r:acme_backup_job_t:s0\""));
+            assert!(access.contains("Enforcing: true"));
+            assert!(access.contains("Policy change: \"detect_and_terminate\""));
+            assert!(access.contains(&format!("Registration SHA256: \"{registration_sha256}\"")));
+            assert!(access.contains(&format!("Policy SHA256: \"{}\"", domain.policy_sha256)));
+            assert!(access.contains(&format!("Declaration: \"{}\"", domain.summary)));
         }
     }
 
