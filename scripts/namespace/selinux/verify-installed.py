@@ -30,6 +30,19 @@ SOCKET = '/run/sigrund/client.sock'
 TOOL = '/usr/local/libexec/sigrund-namespace/tool'
 
 
+def service_events(invocation):
+    log = subprocess.check_output(['journalctl', '-b', '_SYSTEMD_UNIT=sigrund.service',
+                                   '_SYSTEMD_INVOCATION_ID=' + invocation,
+                                   '-o', 'cat', '--no-pager'], text=True)
+    for line in log.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
 class Approver:
     def __init__(self, identity):
         self.pid, self.fd = pty.fork()
@@ -46,16 +59,9 @@ class Approver:
         invocation = subprocess.check_output(['systemctl', 'show', '-p', 'InvocationID', '--value', 'sigrund.service'], text=True).strip()
         previous = self.connections if invocation == self.invocation else 0
         def connected():
-            log = subprocess.check_output(['journalctl', '-u', 'sigrund.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
-                                           '-o', 'cat', '--no-pager'], text=True)
-            count = 0
-            for line in log.splitlines():
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if event.get('event') == 'SOCKET_ADMITTED' and event.get('broker') and event.get('requester_pid') == self.pid:
-                    count += 1
+            count = sum(event.get('event') == 'SOCKET_ADMITTED' and event.get('broker')
+                        and event.get('requester_pid') == self.pid
+                        for event in service_events(invocation))
             return count if count > previous else None
         self.connections = wait_for(connected, 'installed approver admission')
         self.invocation = invocation
@@ -68,7 +74,7 @@ class Approver:
             if packet[0] == 0:
                 self.transcript.extend(packet[1:])
 
-    def confirm(self, process, approve=True, timeout=15):
+    def capture_review(self, process, timeout=15):
         deadline = time.monotonic() + timeout
         pending = bytearray()
         flushed = False
@@ -83,13 +89,28 @@ class Approver:
                 else:
                     flushed |= bool(packet[0] & termios.TIOCPKT_FLUSHREAD)
                 if flushed and b'Approve and sign? [y/yes/n/no] ' in pending:
-                    if approve:
-                        os.write(self.fd, b'yes\n')
                     return pending.decode()
             if process.poll() is not None:
                 out, err = process.communicate()
                 raise RuntimeError('request ended before review: ' + repr((process.returncode, out, err)))
         raise RuntimeError('no private review: ' + pending.decode(errors='replace'))
+
+    def approve(self):
+        os.write(self.fd, b'yes\n')
+
+    def requester_pid(self, execution):
+        return wait_for(
+            lambda: next((event.get('requester_pid') for event in service_events(self.invocation)
+                          if event.get('event') == 'CLIENT_HELLO_VALIDATED'
+                          and event.get('exec_id') == execution), None),
+            'requester PID for the pending approval',
+        )
+
+    def confirm(self, process, approve=True, timeout=15):
+        review = self.capture_review(process, timeout)
+        if approve:
+            self.approve()
+        return review
 
     def close(self):
         os.kill(self.pid, signal.SIGTERM)
@@ -131,6 +152,16 @@ def execution_id(review):
     return re.search(r'exec_id = "([0-9a-f-]+)"', review).group(1)
 
 
+def process_parent(pidfd):
+    # PIDFD_GET_INFO with the published 64-byte v0 prefix. This can read
+    # producer-owned process identity without examining its procfs files.
+    info = bytearray(64)
+    struct.pack_into('=Q', info, 0, 1)  # PIDFD_INFO_PID
+    fcntl.ioctl(pidfd, 0xc040ff0b, info, True)
+    assert struct.unpack_from('=Q', info)[0] & 1
+    return struct.unpack_from('=I', info, 24)[0]  # ppid
+
+
 def audit(execution):
     return [row for row in records() if row.get('exec_id') == execution]
 
@@ -154,17 +185,10 @@ def workload_descendants(execution):
             try:
                 descriptor = os.pidfd_open(int(pid))
                 try:
-                    # PIDFD_GET_INFO with the published 64-byte v0 prefix.
-                    # Unlike proc status, this does not need producer-domain
-                    # procfs read permissions in the administrative harness.
-                    info = bytearray(64)
-                    struct.pack_into('=Q', info, 0, 1)  # PIDFD_INFO_PID
-                    fcntl.ioctl(descriptor, 0xc040ff0b, info, True)
+                    if process_parent(descriptor) == primary:
+                        return pids
                 finally:
                     os.close(descriptor)
-                assert struct.unpack_from('=Q', info)[0] & 1
-                if struct.unpack_from('=I', info, 24)[0] == primary:
-                    return pids
             except ProcessLookupError:
                 pass
     return wait_for(forked, 'actual workload forked descendant')
@@ -196,10 +220,10 @@ def register_b(restart_environment=False):
     subprocess.run(['python3', str(HERE / 'environment.py'), 'anchor', 'b', '--registration', 'container-b'], check=True)
 
 
-def requester(owner, unit, command, *, wait=True):
+def requester(owner, unit, command, *, wait=True, runtime_max_sec=60):
     return ['systemd-run', '--quiet', '--collect', '--unit=' + unit,
             '--property=User=' + owner, '--property=KillMode=control-group',
-            '--property=RuntimeMaxSec=60s',
+            f'--property=RuntimeMaxSec={runtime_max_sec}s',
             '--property=SELinuxContext=system_u:system_r:sigrund_requester_t:s0',
             *(['--wait', '--pipe'] if wait else []), *command]
 
