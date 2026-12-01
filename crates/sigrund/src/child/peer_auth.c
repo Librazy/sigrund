@@ -168,24 +168,29 @@ static int labeled_peer(int socket, unsigned role) {
     if (!valid) { errno = EPERM; return -1; }
     return 0;
 }
-int sigrun_authenticate_host_peer(int socket, unsigned role) {
+/* Returns one for the initial user namespace, zero for a descendant, or -1
+ * when the modern pidfd identity lookup fails. */
+int sigrund_initial_userns(void) {
     int pidfd = syscall(SYS_pidfd_open, syscall(SYS_getpid), 0);
     if (pidfd < 0) return -1;
     int userns = syscall(SYS_ioctl, pidfd, PIDFD_GET_USER_NAMESPACE, 0);
     int saved = errno;
     syscall(SYS_close, pidfd);
-    int initial;
     if (userns < 0) {
         if (saved != ENOTTY) { errno = saved; return -1; }
-        initial = initial_userns_compat();
-    } else {
-        struct stat identity;
-        int result = syscall(SYS_fstat, userns, &identity);
-        saved = errno;
-        syscall(SYS_close, userns);
-        if (result < 0) { errno = saved; return -1; }
-        initial = (uint64_t)identity.st_ino == INITIAL_USERNS_INO;
+        return initial_userns_compat();
     }
+    struct stat identity;
+    int result = syscall(SYS_fstat, userns, &identity);
+    saved = errno;
+    syscall(SYS_close, userns);
+    if (result < 0) { errno = saved; return -1; }
+    return (uint64_t)identity.st_ino == INITIAL_USERNS_INO;
+}
+
+int sigrun_authenticate_host_peer(int socket, unsigned role) {
+    int initial = sigrund_initial_userns();
+    if (initial < 0) return -1;
     if (!initial) return labeled_peer(socket, role);
     struct ucred peer;
     socklen_t length = sizeof(peer);
