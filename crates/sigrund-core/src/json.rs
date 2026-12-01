@@ -271,7 +271,7 @@ impl Parser<'_, '_> {
     }
 }
 
-fn is_forbidden_character(character: char) -> bool {
+pub(crate) fn is_forbidden_character(character: char) -> bool {
     let code = character as u32;
     (code <= 0x1f)
         || (0x7f..=0x9f).contains(&code)
