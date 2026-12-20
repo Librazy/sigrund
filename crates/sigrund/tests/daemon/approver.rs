@@ -354,7 +354,11 @@ fn launch_approver(fixture: &Fixture, identity: &Path) -> (File, DaemonChild) {
 }
 fn wait_for_reconnect(fixture: &Fixture, before: usize, approver: &mut DaemonChild) {
     wait_for(|| {
-        assert!(approver.0.try_wait().unwrap().is_none(), "watcher exited");
+        if let Some(status) = approver.0.try_wait().unwrap() {
+            let stderr = fs::read_to_string(fixture.directory.path().join("approver.stderr"))
+                .unwrap_or_default();
+            panic!("watcher exited ({status}): {stderr}");
+        }
         fs::read_to_string(&fixture.diagnostics)
             .unwrap()
             .lines()
@@ -1137,11 +1141,12 @@ fn tui_review_and_signing(fixture: &Fixture, identity: &Path) {
 fn opt_in_passphrase_cache_end_to_end(fixture: &Fixture, identity: &Path) {
     let original_signers = fs::read_to_string(&fixture.signers).unwrap();
     let cached_signers = original_signers.replacen(
-        "max_ttl_secs = ",
-        "passphrase_cache_ttl_secs = 60\nmax_ttl_secs = ",
+        "passphrase_cache_ttl_secs = 0",
+        "passphrase_cache_ttl_secs = 60",
         1,
     );
     assert_ne!(cached_signers, original_signers);
+    sigrund_core::config::SignerPolicyFile::from_toml(cached_signers.as_bytes()).unwrap();
     fs::write(&fixture.signers, &cached_signers).unwrap();
 
     for binary in [
@@ -1170,21 +1175,34 @@ fn opt_in_passphrase_cache_end_to_end(fixture: &Fixture, identity: &Path) {
                 tui_navigate_until(&mut terminal, b"\x1b[F", b"Grant");
                 terminal.write_all(b"yes\r").unwrap();
                 if first_request {
-                    let signing = terminal_until(&mut terminal, b"Enter passphrase", false, |_| {});
+                    let signing =
+                        terminal_until(&mut terminal, b"Enter passphrase: ", false, |_| {});
                     assert!(signing.contains("sigrund-approve-tui | Signing"));
+                    wait_for(|| tty_attributes(&terminal).c_lflag & libc::ECHO == 0);
                     terminal.write_all(b"approver-test\n").unwrap();
+                    assert_eq!(decision(&mut client).status, "APPROVED");
+                    tui_until(&mut terminal, b"Waiting");
+                } else {
+                    assert_eq!(decision(&mut client).status, "APPROVED");
+                    let warm = terminal_until(&mut terminal, b"Waiting", false, |_| {});
+                    assert!(!warm.contains("\x1b[?1049l"));
+                    assert!(!warm.contains("Enter passphrase"));
                 }
-                assert_eq!(decision(&mut client).status, "APPROVED");
-                tui_until(&mut terminal, b"Waiting");
             } else {
                 prompt(&mut terminal);
                 terminal.write_all(b"yes\n").unwrap();
                 if first_request {
                     let text = tty_until(&mut terminal, b": ");
                     assert!(text.contains("Enter passphrase"));
+                    wait_for(|| tty_attributes(&terminal).c_lflag & libc::ECHO == 0);
                     terminal.write_all(b"approver-test\n").unwrap();
+                    assert_eq!(decision(&mut client).status, "APPROVED");
+                    // Consume the TIOCPKT_FLUSHREAD emitted by TermiosGuard::restore()
+                    // so the next request's prompt() waits for confirm()'s own flush.
+                    text_approval_output(&mut terminal, b"");
+                } else {
+                    assert_eq!(decision(&mut client).status, "APPROVED");
                 }
-                assert_eq!(decision(&mut client).status, "APPROVED");
             }
             drop(client);
             fixture.wait_for_cleanup(before);
