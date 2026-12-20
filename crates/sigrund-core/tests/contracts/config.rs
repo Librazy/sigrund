@@ -251,3 +251,147 @@ fn unresolved_named_thin_account_is_not_the_internal_numeric_placeholder() {
         .target_uid = 0;
     assert!(profile.validate_for_peer(&numeric, 0).is_err());
 }
+
+#[test]
+fn signer_passphrase_cache_is_opt_in_bounded_and_ssh_only() {
+    let mut policy =
+        SignerPolicyFile::from_toml(include_bytes!("../../../../config/signers.toml.example"))
+            .unwrap();
+    assert_eq!(policy.signers[0].passphrase_cache_ttl_secs, 0);
+    let key = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
+        SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+    ));
+    policy.signers[0].signature_type = "ssh-ed25519".into();
+    policy.signers[0].require_user_presence = false;
+    policy.signers[0].public_key = key.to_openssh().unwrap();
+    let mvp = config("[mvp]").unwrap();
+    for ttl in [
+        0,
+        1,
+        900,
+        sigrund_core::config::MAX_PASSPHRASE_CACHE_TTL_SECS,
+    ] {
+        policy.signers[0].passphrase_cache_ttl_secs = ttl;
+        policy.validate_against(&mvp).unwrap();
+    }
+    policy.signers[0].passphrase_cache_ttl_secs =
+        sigrund_core::config::MAX_PASSPHRASE_CACHE_TTL_SECS + 1;
+    assert!(policy.validate_against(&mvp).is_err());
+
+    let sk_key = ssh_key::PublicKey::from(ssh_key::public::SkEd25519::new(
+        ssh_key::public::Ed25519PublicKey(
+            SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        ),
+        "ssh:",
+    ));
+    policy.signers[0].signature_type = "sk-ssh-ed25519".into();
+    policy.signers[0].public_key = sk_key.to_openssh().unwrap();
+    policy.signers[0].passphrase_cache_ttl_secs = 600;
+    policy.validate_against(&mvp).unwrap();
+
+    let non_mvp = config("").unwrap();
+    policy.signers[0].signature_type = "raw-ed25519".into();
+    policy.signers[0].public_key =
+        STANDARD.encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+    assert!(policy.validate_against(&non_mvp).is_err());
+    policy.signers[0].passphrase_cache_ttl_secs = 0;
+    policy.validate_against(&non_mvp).unwrap();
+}
+
+#[test]
+fn signers_reject_shared_public_keys_across_ids_comments_and_formats() {
+    let base =
+        SignerPolicyFile::from_toml(include_bytes!("../../../../config/signers.toml.example"))
+            .unwrap()
+            .signers
+            .remove(0);
+    let raw_bytes_a = SigningKey::from_bytes(&[11; 32]).verifying_key().to_bytes();
+    let raw_bytes_b = SigningKey::from_bytes(&[22; 32]).verifying_key().to_bytes();
+    let ssh_pub_a = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(raw_bytes_a))
+        .to_openssh()
+        .unwrap();
+    let ssh_pub_b = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(raw_bytes_b))
+        .to_openssh()
+        .unwrap();
+    let sk_pub_a = ssh_key::PublicKey::from(ssh_key::public::SkEd25519::new(
+        ssh_key::public::Ed25519PublicKey(raw_bytes_a),
+        "ssh:",
+    ))
+    .to_openssh()
+    .unwrap();
+    let sk_pub_a_alt_app = ssh_key::PublicKey::from(ssh_key::public::SkEd25519::new(
+        ssh_key::public::Ed25519PublicKey(raw_bytes_a),
+        "ssh:second-handle",
+    ))
+    .to_openssh()
+    .unwrap();
+
+    let mut signer_a = base.clone();
+    signer_a.signer_id = "operator-a".into();
+    signer_a.signature_type = "ssh-ed25519".into();
+    signer_a.require_user_presence = false;
+    signer_a.public_key = format!("{ssh_pub_a} comment-a");
+
+    let mut signer_b = signer_a.clone();
+    signer_b.signer_id = "operator-b".into();
+    signer_b.public_key = format!("{ssh_pub_b} comment-b");
+
+    let mvp_cfg = config("[mvp]\napproval_signer_id = 'operator-a'").unwrap();
+    let non_mvp_cfg = config("").unwrap();
+
+    // Distinct Ed25519 keys succeed.
+    SignerPolicyFile {
+        signers: vec![signer_a.clone(), signer_b.clone()],
+    }
+    .validate_against(&mvp_cfg)
+    .unwrap();
+
+    // Same ssh-ed25519 key with different signer_id and OpenSSH comment fails.
+    let mut dup_comment = signer_b.clone();
+    dup_comment.public_key = format!("{ssh_pub_a} completely-different-comment");
+    assert!(
+        SignerPolicyFile {
+            signers: vec![signer_a.clone(), dup_comment],
+        }
+        .validate_against(&mvp_cfg)
+        .is_err()
+    );
+
+    // Same underlying Ed25519 key across ssh-ed25519 and sk-ssh-ed25519 fails.
+    let mut dup_sk = signer_b.clone();
+    dup_sk.signature_type = "sk-ssh-ed25519".into();
+    dup_sk.public_key = sk_pub_a.clone();
+    assert!(
+        SignerPolicyFile {
+            signers: vec![signer_a.clone(), dup_sk.clone()],
+        }
+        .validate_against(&mvp_cfg)
+        .is_err()
+    );
+
+    // Two sk-ssh-ed25519 signers sharing the same 32-byte key (even with different app strings) fail.
+    let mut sk_first = dup_sk;
+    sk_first.signer_id = "operator-a".into();
+    let mut sk_second = sk_first.clone();
+    sk_second.signer_id = "operator-b".into();
+    sk_second.public_key = format!("{sk_pub_a_alt_app} second-token");
+    assert!(
+        SignerPolicyFile {
+            signers: vec![sk_first, sk_second],
+        }
+        .validate_against(&mvp_cfg)
+        .is_err()
+    );
+
+    // Same underlying Ed25519 key across ssh-ed25519 and raw-ed25519 fails.
+    let mut dup_raw = signer_b;
+    dup_raw.signature_type = "raw-ed25519".into();
+    dup_raw.public_key = STANDARD.encode(raw_bytes_a);
+    assert!(
+        SignerPolicyFile {
+            signers: vec![signer_a, dup_raw],
+        }
+        .validate_against(&non_mvp_cfg)
+        .is_err()
+    );
+}

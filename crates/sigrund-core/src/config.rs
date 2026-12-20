@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use ssh_key::{Algorithm, PublicKey};
+use ssh_key::PublicKey;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -392,6 +392,8 @@ impl PolicyGeneration {
     }
 }
 
+pub const MAX_PASSPHRASE_CACHE_TTL_SECS: u64 = 86_400;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignerPolicyFile {
@@ -413,6 +415,8 @@ pub struct SignerConfig {
     pub require_user_presence: bool,
     #[serde(default)]
     pub require_user_verification: bool,
+    #[serde(default)]
+    pub passphrase_cache_ttl_secs: u64,
     pub allowed_requester_uids: Vec<u32>,
     #[serde(default)]
     pub allowed_target_uids: Vec<u32>,
@@ -458,7 +462,15 @@ impl SignerPolicyFile {
                 "approval_signer_id must select exactly one configured signer".into(),
             ));
         }
+        #[derive(Ord, PartialOrd, Eq, PartialEq)]
+        enum KeyIdentity<'a> {
+            Ed25519([u8; 32]),
+            OpenPgp(&'a str),
+            Sigstore(&'a str),
+        }
+
         let mut signer_ids = BTreeSet::new();
+        let mut signer_keys = BTreeSet::new();
         for signer in &self.signers {
             validate_namespace_policy(&daemon.namespace_profiles, &signer.namespace_rules)?;
 
@@ -551,6 +563,23 @@ impl SignerPolicyFile {
                     signer.signer_id
                 )));
             }
+            if signer.passphrase_cache_ttl_secs > MAX_PASSPHRASE_CACHE_TTL_SECS {
+                return Err(CoreError::Config(format!(
+                    "signer {} passphrase_cache_ttl_secs exceeds {MAX_PASSPHRASE_CACHE_TTL_SECS}",
+                    signer.signer_id
+                )));
+            }
+            if signer.passphrase_cache_ttl_secs > 0
+                && !matches!(
+                    signer.signature_type.as_str(),
+                    "ssh-ed25519" | "sk-ssh-ed25519"
+                )
+            {
+                return Err(CoreError::Config(format!(
+                    "signer {} enables passphrase caching for a non-SSH signature",
+                    signer.signer_id
+                )));
+            }
             if signer.public_key.is_empty()
                 || signer.public_key.len() > 65_536
                 || !signer.public_key.is_ascii()
@@ -561,45 +590,64 @@ impl SignerPolicyFile {
                     signer.signer_id
                 )));
             }
-            if signer.signature_type == "raw-ed25519" {
-                let key = STANDARD.decode(&signer.public_key).map_err(|_| {
-                    CoreError::Config(format!(
-                        "signer {} has invalid Ed25519 key Base64",
-                        signer.signer_id
-                    ))
-                })?;
-                if key.len() != 32 || STANDARD.encode(&key) != signer.public_key {
-                    return Err(CoreError::Config(format!(
-                        "signer {} has non-canonical Ed25519 key Base64",
-                        signer.signer_id
-                    )));
-                }
-            } else {
-                let valid = match signer.signature_type.as_str() {
-                    "ssh-ed25519" => PublicKey::from_openssh(&signer.public_key)
-                        .map(|key| key.algorithm() == Algorithm::Ed25519)
-                        .unwrap_or(false),
-                    "sk-ssh-ed25519" => PublicKey::from_openssh(&signer.public_key)
-                        .map(|key| key.algorithm() == Algorithm::SkEd25519)
-                        .unwrap_or(false),
-                    "openpgp-v4-ed25519" => {
-                        matches!(signer.public_key.len(), 40 | 64)
-                            && signer
-                                .public_key
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            let key_identity =
+                if signer.signature_type == "raw-ed25519" {
+                    let key = STANDARD.decode(&signer.public_key).map_err(|_| {
+                        CoreError::Config(format!(
+                            "signer {} has invalid Ed25519 key Base64",
+                            signer.signer_id
+                        ))
+                    })?;
+                    if key.len() != 32 || STANDARD.encode(&key) != signer.public_key {
+                        return Err(CoreError::Config(format!(
+                            "signer {} has non-canonical Ed25519 key Base64",
+                            signer.signer_id
+                        )));
                     }
-                    // Sigstore trust is anchored in trusted_root.json; the
-                    // configured value is a pinned printable identity/key.
-                    "sigstore-bundle-v0.3" => signer.public_key.len() >= 16,
-                    _ => false,
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&key);
+                    KeyIdentity::Ed25519(raw)
+                } else {
+                    let identity =
+                        match signer.signature_type.as_str() {
+                            "ssh-ed25519" => PublicKey::from_openssh(&signer.public_key)
+                                .ok()
+                                .and_then(|key| {
+                                    key.key_data()
+                                        .ed25519()
+                                        .map(|ed| KeyIdentity::Ed25519(ed.0))
+                                }),
+                            "sk-ssh-ed25519" => PublicKey::from_openssh(&signer.public_key)
+                                .ok()
+                                .and_then(|key| {
+                                    key.key_data()
+                                        .sk_ed25519()
+                                        .map(|sk| KeyIdentity::Ed25519(sk.public_key().0))
+                                }),
+                            "openpgp-v4-ed25519" => (matches!(signer.public_key.len(), 40 | 64)
+                                && signer
+                                    .public_key
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+                            .then_some(KeyIdentity::OpenPgp(signer.public_key.as_str())),
+                            // Sigstore trust is anchored in trusted_root.json; the
+                            // configured value is a pinned printable identity/key.
+                            "sigstore-bundle-v0.3" => (signer.public_key.len() >= 16)
+                                .then_some(KeyIdentity::Sigstore(signer.public_key.as_str())),
+                            _ => None,
+                        };
+                    identity.ok_or_else(|| {
+                        CoreError::Config(format!(
+                            "signer {} has malformed public key",
+                            signer.signer_id
+                        ))
+                    })?
                 };
-                if !valid {
-                    return Err(CoreError::Config(format!(
-                        "signer {} has malformed public key",
-                        signer.signer_id
-                    )));
-                }
+            if !signer_keys.insert(key_identity) {
+                return Err(CoreError::Config(format!(
+                    "signer {} shares a public key with another configured signer",
+                    signer.signer_id
+                )));
             }
             if signer.max_ttl_secs == 0
                 || signer.max_ttl_secs > daemon.max_ttl_secs

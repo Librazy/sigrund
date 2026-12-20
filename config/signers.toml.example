@@ -4,6 +4,7 @@ type = "sk-ssh-ed25519"
 public_key = "sk-ssh-ed25519@openssh.com AAAA..."
 require_user_presence = true
 require_user_verification = false
+passphrase_cache_ttl_secs = 0
 allowed_requester_uids = [1001]
 allowed_target_uids = [0, 33]
 allowed_target_gids = [0, 33]
