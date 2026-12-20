@@ -345,6 +345,7 @@ fn namespace_fixture() {
     );
     assert!(fixture.state.join("state.sqlite").exists());
     tui_review_and_signing(&fixture, &identity);
+    opt_in_passphrase_cache_end_to_end(&fixture, &identity);
     daemon.stop();
 }
 
@@ -1131,4 +1132,71 @@ fn tui_review_and_signing(fixture: &Fixture, identity: &Path) {
     wait_for(|| approver.0.try_wait().unwrap().is_some());
     assert!(approver.0.wait().unwrap().success());
     assert_tty_attributes_restored(&terminal, &original);
+}
+
+fn opt_in_passphrase_cache_end_to_end(fixture: &Fixture, identity: &Path) {
+    let original_signers = fs::read_to_string(&fixture.signers).unwrap();
+    let cached_signers = original_signers.replacen(
+        "max_ttl_secs = ",
+        "passphrase_cache_ttl_secs = 60\nmax_ttl_secs = ",
+        1,
+    );
+    assert_ne!(cached_signers, original_signers);
+    fs::write(&fixture.signers, &cached_signers).unwrap();
+
+    for binary in [
+        env!("CARGO_BIN_EXE_sigrund-approve"),
+        env!("CARGO_BIN_EXE_sigrund-approve-tui"),
+    ] {
+        let admission = fixture.diagnostic_count();
+        let (mut terminal, mut approver, original) =
+            launch_approval_binary(fixture, identity, binary, |command| {
+                command.env_remove("SSH_AUTH_SOCK");
+            });
+        wait_for_reconnect(fixture, admission, &mut approver);
+        let tui = binary == env!("CARGO_BIN_EXE_sigrund-approve-tui");
+        if tui {
+            tui_until(&mut terminal, b"Waiting");
+        }
+        for first_request in [true, false] {
+            let before = fixture.diagnostic_count();
+            let mut client = fixture.admitted_client();
+            send_hello(&mut client, &fixture.executable);
+            if tui {
+                tui_until(&mut terminal, b"Approve");
+                tui_navigate_until(&mut terminal, b"5", b"Verified");
+                terminal.write_all(b"a").unwrap();
+                tui_until(&mut terminal, b"Type");
+                tui_navigate_until(&mut terminal, b"\x1b[F", b"Grant");
+                terminal.write_all(b"yes\r").unwrap();
+                if first_request {
+                    let signing = terminal_until(&mut terminal, b"Enter passphrase", false, |_| {});
+                    assert!(signing.contains("sigrund-approve-tui | Signing"));
+                    terminal.write_all(b"approver-test\n").unwrap();
+                }
+                assert_eq!(decision(&mut client).status, "APPROVED");
+                tui_until(&mut terminal, b"Waiting");
+            } else {
+                prompt(&mut terminal);
+                terminal.write_all(b"yes\n").unwrap();
+                if first_request {
+                    let text = tty_until(&mut terminal, b": ");
+                    assert!(text.contains("Enter passphrase"));
+                    terminal.write_all(b"approver-test\n").unwrap();
+                }
+                assert_eq!(decision(&mut client).status, "APPROVED");
+            }
+            drop(client);
+            fixture.wait_for_cleanup(before);
+        }
+        if tui {
+            terminal.write_all(b"q").unwrap();
+            wait_for(|| approver.0.try_wait().unwrap().is_some());
+            assert!(approver.0.wait().unwrap().success());
+        } else {
+            drop(approver);
+        }
+        assert_tty_attributes_restored(&terminal, &original);
+    }
+    fs::write(&fixture.signers, original_signers).unwrap();
 }

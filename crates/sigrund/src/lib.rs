@@ -23,6 +23,7 @@ mod overlay;
 mod preparation;
 pub mod reaper;
 mod runtime;
+mod secret_signer;
 mod sequencer;
 mod service;
 pub mod snapshot;
