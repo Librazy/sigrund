@@ -225,18 +225,21 @@ pub(crate) fn allowed(
     class: &str,
     permissions: &str,
 ) -> io::Result<()> {
-    let values = [source, target, class, permissions].map(|value| CString::new(value).unwrap());
+    let values = [source, target, class, permissions]
+        .map(|value| CString::new(value).map_err(io::Error::other));
+    let [source, target, class, permissions] = values;
+    let (source, target, class, permissions) = (source?, target?, class?, permissions?);
     if unsafe {
         sigrund_lsm_allowed(
-            values[0].as_ptr(),
-            values[1].as_ptr(),
-            values[2].as_ptr(),
-            values[3].as_ptr(),
+            source.as_ptr(),
+            target.as_ptr(),
+            class.as_ptr(),
+            permissions.as_ptr(),
         )
     } != 0
     {
         return Err(io::Error::other(
-            "SELinux policy does not permit the required traced NNP transition",
+            "SELinux policy does not permit the required access vector",
         ));
     }
     Ok(())

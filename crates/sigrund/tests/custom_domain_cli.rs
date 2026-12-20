@@ -174,3 +174,45 @@ fn descriptor_commands_reject_oversized_files_before_policy_checks() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("oversized domain descriptor"));
     }
 }
+
+#[test]
+fn fingerprint_rejects_invalid_and_reserved_contexts_before_policy_checks() {
+    for context in [
+        "bad",
+        "system_u:system_r:sigrund_daemon_t:s0",
+        "system_u:system_r:sigrund_root_workload_t:s0",
+        "system_u:system_r:acme_t:s0\n",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sigrundctl"))
+            .args(["selinux-domain", "fingerprint", context])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{context}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid registered SELinux domain"),
+            "{context}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn profile_export_rejects_oversized_config_files() {
+    let temporary = tempfile::tempdir().unwrap();
+    let config = temporary.path().join("oversized.toml");
+    fs::File::create(&config)
+        .unwrap()
+        .set_len(1_048_577)
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sigrundctl"))
+        .args(["profile", "export", "any", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("input exceeds size bound"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

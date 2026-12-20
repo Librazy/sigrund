@@ -193,7 +193,9 @@ fn read_active_booleans(path: &Path) -> io::Result<BTreeMap<String, bool>> {
 }
 
 pub fn policy_fingerprint(context: &str) -> io::Result<String> {
+    RegisteredDomain::validate_context(context).map_err(io::Error::other)?;
     let guard = crate::lsm::PolicyGuard::open(context)?;
+    verify_canonical_context(context)?;
     fingerprint_in_epoch(&guard)
 }
 

@@ -121,20 +121,29 @@ pub struct RegisteredDomain {
     pub policy_sha256: String,
 }
 impl RegisteredDomain {
-    pub fn validate(&self) -> crate::Result<()> {
-        crate::host::identifier(&self.id)?;
-        let parts: Vec<_> = self.context.splitn(4, ':').collect();
-        if self.schema != "sigrund.selinux-domain.v1"
-            || !self.enforcing
-            || self.policy_change != "detect_and_terminate"
-            || parts.len() != 4
+    pub fn validate_context(context: &str) -> crate::Result<()> {
+        let parts: Vec<_> = context.splitn(4, ':').collect();
+        if parts.len() != 4
             || parts.iter().any(|p| p.is_empty())
-            || self.context.len() > 4096
-            || self
-                .context
+            || context.len() > 4096
+            || context
                 .chars()
                 .any(|c| crate::json::is_forbidden_character(c) || c.is_whitespace())
             || parts[2].starts_with("sigrund_")
+        {
+            return Err(crate::CoreError::Protocol(
+                "invalid registered SELinux domain".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        crate::host::identifier(&self.id)?;
+        Self::validate_context(&self.context)?;
+        if self.schema != "sigrund.selinux-domain.v1"
+            || !self.enforcing
+            || self.policy_change != "detect_and_terminate"
             || self.summary.is_empty()
             || self.summary.len() > 4096
             || self

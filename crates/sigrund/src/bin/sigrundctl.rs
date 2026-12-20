@@ -177,8 +177,9 @@ fn profile_command(command: ProfileCommand) -> std::io::Result<()> {
         #[serde(default)]
         namespace_rules: Vec<sigrund_core::namespace::ScopedRule>,
     }
-    let config: Candidates =
-        toml::from_str(&fs::read_to_string(config)?).map_err(std::io::Error::other)?;
+    let raw = bounded_read(&config, 1_048_576)?;
+    let text = std::str::from_utf8(&raw).map_err(std::io::Error::other)?;
+    let config: Candidates = toml::from_str(text).map_err(std::io::Error::other)?;
     let mut profiles = Vec::new();
     for p in &config.host_profiles {
         if target != Some(ProfileTarget::Namespace) && p.profile_id == id {
