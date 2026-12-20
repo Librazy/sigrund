@@ -384,12 +384,12 @@ def host_resource_ownership(parent, binaries, evidence):
                                  and r.get('reason','').startswith('host ') for r in f.records()), 'private host quota classification')
             assert not select.select([entered_r],[],[],0.05)[0], 'quota refunded before actual close/reap: '+resource
             assert count(f) == 0 and f.empty()
-            first_token = next(json.loads(line)['worker_task'] for line in f.diagnostics.read_text().splitlines()
-                               if json.loads(line).get('event') == 'SOCKET_ADMITTED' and not json.loads(line).get('broker'))
+            first_token = next(r['worker_task'] for r in f.diagnostic_records()
+                               if r.get('event') == 'SOCKET_ADMITTED' and not r.get('broker'))
             os.write(release_w,b'x')
             # Wait for actual disposal before verifying capacity is usable again.
-            wait_for(lambda: any(json.loads(line).get('event') == 'FD_VALIDATION_COMPLETE' and json.loads(line).get('worker_task') == first_token
-                                 for line in f.diagnostics.read_text().splitlines()),
+            wait_for(lambda: any(r.get('event') == 'FD_VALIDATION_COMPLETE' and r.get('worker_task') == first_token
+                                 for r in f.diagnostic_records()),
                      'retained source disposal')
             third = submit()
             assert select.select([entered_r],[],[],4)[0], 'quota not released after actual disposal: '+resource

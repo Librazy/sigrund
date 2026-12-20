@@ -114,7 +114,11 @@ def client(route, owner):
 
 
 def records():
-    return [json.loads(line) for line in Path('/var/log/sigrund/audit.jsonl').read_text().splitlines()]
+    raw = Path('/var/log/sigrund/audit.jsonl').read_bytes()
+    complete, sep, _ = raw.rpartition(b'\n')
+    if not sep:
+        return []
+    return [json.loads(line.decode('utf-8')) for line in complete.split(b'\n')]
 
 
 def wait_for(predicate, description):

@@ -79,6 +79,19 @@ def command_source(name):
     raise RuntimeError('no memfd-compatible standalone fixture tool: ' + name)
 
 
+def complete_jsonl_records(path, offset=0):
+    # The daemon can still be appending the final record, including a UTF-8
+    # codepoint or the trailing newline after otherwise valid JSON. Parse
+    # only complete newline-terminated lines so live polls never fail mid-write.
+    if not path.exists():
+        return []
+    raw = path.read_bytes()[offset:]
+    complete, sep, _ = raw.rpartition(b'\n')
+    if not sep:
+        return []
+    return [json.loads(line.decode('utf-8')) for line in complete.split(b'\n')]
+
+
 def wait_for(condition, description, timeout=6):
     deadline = time.monotonic() + timeout
     while not condition():
@@ -267,15 +280,18 @@ class Fixture:
             return self
         def ready():
             if self.process.poll() is not None:
-                raise AssertionError(self.diagnostics.read_text())
-            return self.client.exists() and 'DAEMON_READY' in self.diagnostics.read_text()[log_offset:]
+                raise AssertionError(self.diagnostics.read_text(errors='replace'))
+            return self.client.exists() and any(
+                record.get('event') == 'DAEMON_READY'
+                for record in self.diagnostic_records(offset=log_offset)
+            )
         wait_for(ready, 'daemon startup')
         return self
 
     def signed(self, command, args=(), uid=65534, target_uid=33,
                capabilities=(), env_exact=None, input_bytes=None,
                supplementary_gids=(33,), executable_trust=None):
-        genesis = json.loads(self.log.read_text().splitlines()[0])
+        genesis = self.records()[0]
         value = {
             'version': '3.0', 'grant_id': uuid7(), 'host_id': genesis['host_id'],
             'requester_uid': uid, 'requester_gid': uid, 'request_origin': 'client_full',
@@ -362,7 +378,10 @@ class Fixture:
         return stream
 
     def records(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return complete_jsonl_records(self.log)
+
+    def diagnostic_records(self, offset=0):
+        return complete_jsonl_records(self.diagnostics, offset=offset)
 
     def empty(self):
         return not list((self.group / 'jobs').glob('job-*'))
