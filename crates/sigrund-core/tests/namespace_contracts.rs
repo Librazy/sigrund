@@ -196,7 +196,7 @@ fn process_review_binds_selector_generation_profile_and_exact_csr() {
             root.intent_sha256 = root.intent.sha256().unwrap();
             root.target_binding = binding.target_binding;
             root.security_constraints = binding.security_constraints;
-            let root_csr = Csr::new(root).unwrap();
+            let root_csr = Csr::new(root.clone()).unwrap();
             admin.csr_sha256 = sha256_hex(root_csr.as_bytes());
             admin.verify_csr(&root_csr).unwrap();
             assert!(
@@ -205,6 +205,29 @@ fn process_review_binds_selector_generation_profile_and_exact_csr() {
                     .unwrap()
                     .contains("container containment is best effort")
             );
+            {
+                use sigrund_core::workload::Workload;
+                let mut builtin = admin.clone();
+                builtin.constraints.selinux.enforcing = true;
+                builtin.constraints.selinux.policy_change = "detect_and_terminate".into();
+                for workload in [Workload::Data, Workload::Network, Workload::Maintenance] {
+                    builtin.constraints.selinux.context = workload.context().into();
+                    let binding = builtin.binding().unwrap();
+                    let mut warrant = root.clone();
+                    warrant.target_binding = binding.target_binding;
+                    warrant.security_constraints = binding.security_constraints;
+                    let csr = Csr::new(warrant).unwrap();
+                    builtin.csr_sha256 = sha256_hex(csr.as_bytes());
+                    let display: serde_json::Value =
+                        serde_json::from_str(&builtin.render(&csr).unwrap()).unwrap();
+                    assert_eq!(
+                        display["workload_lsm_transition"],
+                        "required transition to the exact enforcing SELinux context in security_constraints",
+                        "{workload:?}"
+                    );
+                    assert_eq!(display["workload_authority"], workload.authority());
+                }
+            }
             {
                 use sigrund_core::{executable::ExecutableTrust, namespace::ExecutableStorage};
                 let mut direct = admin.clone();

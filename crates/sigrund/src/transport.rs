@@ -19,6 +19,30 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// Compare open file descriptions, including dup/SCM_RIGHTS aliases.
+/// File metadata alone cannot distinguish independent opens of the same inode.
+pub(crate) fn same_open_file_description(
+    local: RawFd,
+    pid: i32,
+    remote: RawFd,
+) -> io::Result<bool> {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_kcmp,
+            libc::getpid(),
+            pid,
+            0usize, // KCMP_FILE
+            local as usize,
+            remote as usize,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result == 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerCredentials {
     pub pid: i32,

@@ -282,10 +282,25 @@ mod tests {
                 constraints,
             )
             .unwrap();
-        let epoch =
-            EpochOwner::publish(&File::open(dir.path()).unwrap(), vec![bundle.clone()]).unwrap();
+        let mut custom = bundle.constraints.clone();
+        custom.schema = "sigrund.host-custom-domain.v1".into();
+        custom.profile_id = "custom-epoch".into();
+        custom.lsm = "selinux_workload_required".into();
+        custom.verify_exec_stop = true;
+        let descriptor = include_str!("../../../config/selinux-domain.toml.example")
+            .replace("REPLACE_WITH_CURRENT_POLICY_FINGERPRINT", &"a".repeat(64));
+        let mut domain = crate::selinux_domains::parse(descriptor.as_bytes()).unwrap();
+        domain.summary = "Read café backup data and write the \"archive\"".into();
+        custom.custom_domain = Some(domain);
+        let custom = target.bundle(bundle.host_id.clone(), custom).unwrap();
+        let epoch = EpochOwner::publish(
+            &File::open(dir.path()).unwrap(),
+            vec![bundle.clone(), custom.clone()],
+        )
+        .unwrap();
         let path = dir.path().join("host-epoch.json");
         assert_eq!(live_bundle(&path, "host-baseline").unwrap(), bundle);
+        assert_eq!(live_bundle(&path, "custom-epoch").unwrap(), custom);
         let mut w = sigrund_core::v3::Warrant::parse_canonical(include_bytes!(
             "../../sigrund-core/tests/fixtures/v3-host/warrant.json"
         ))

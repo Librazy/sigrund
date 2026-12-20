@@ -158,6 +158,11 @@ impl JobSupervisor {
                                             .expect("executable owner")
                                             .executable
                                             .verify_exec_checked(pid, &credentials, check)?;
+                                        if request.host_profile.as_ref().is_some_and(|p| p.custom_domain.is_some())
+                                            || request.process.as_ref().is_some_and(|p| p.lease.constraints().custom_domain.is_some())
+                                        {
+                                            verify_stdio(pid, retained_stdio(request)?, check)?;
+                                        }
                                         if request.process.is_some() {
                                             crate::process_request::verify_execution(
                                                 request,
@@ -165,6 +170,14 @@ impl JobSupervisor {
                                                 owner.cgroup.as_ref().expect("job placement"),
                                                 check,
                                             )
+                                        } else if let Some(domain) = request.host_profile.as_ref().and_then(|p| p.custom_domain.as_ref()) {
+                                            check()?;
+                                            let actual = std::fs::read_to_string(format!("/proc/{pid}/attr/current"))?;
+                                            if actual.trim_end_matches(['\0', '\n']) != domain.context {
+                                                return Err(io::Error::other("actual SELinux context differs from approved domain"));
+                                            }
+                                            check()?;
+                                            Ok(serde_json::json!({"selinux_context":domain.context,"registration_sha256":domain.sha256().map_err(io::Error::other)?,"policy_sha256":domain.policy_sha256}))
                                         } else {
                                             Ok(serde_json::Value::Null)
                                         }
@@ -324,6 +337,51 @@ pub(crate) fn eligible_for_release(job: &CommittedJob) -> io::Result<()> {
     }
     Ok(())
 }
+fn retained_stdio(request: &crate::workers::ValidatedRequest) -> io::Result<[RawFd; 3]> {
+    let stdin = request
+        .snapshots
+        .as_ref()
+        .and_then(|s| s.stdin.as_ref())
+        .map(|s| s.as_fd().as_raw_fd())
+        .or_else(|| {
+            request
+                .prepared
+                .as_ref()
+                .and_then(|p| p.null_stdin.as_ref().map(AsRawFd::as_raw_fd))
+        })
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    let [.., stdout, stderr] = request.rights.as_slice() else {
+        return Err(io::Error::other("missing output rights"));
+    };
+    Ok([stdin, stdout.as_raw_fd(), stderr.as_raw_fd()])
+}
+
+/// SELinux can close or replace descriptors during exec. The tracee is still
+/// stopped, so compare its stdio to the same retained descriptions used at spawn.
+fn verify_stdio(
+    pid: i32,
+    expected: [RawFd; 3],
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    for (index, fd) in expected.into_iter().enumerate() {
+        check()?;
+        match crate::transport::same_open_file_description(fd, pid, index as RawFd) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(io::Error::other(format!(
+                    "stdio fd {index} changed during exec"
+                )));
+            }
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "could not verify exec stdio fd {index}: {error}"
+                )));
+            }
+        }
+    }
+    check()
+}
+
 fn spawn(owner: &mut PreparedJob) -> io::Result<Spawned> {
     let request = owner.job.lease.request();
     if let Some(process) = &request.process {
@@ -352,21 +410,7 @@ fn spawn(owner: &mut PreparedJob) -> io::Result<Spawned> {
         .snapshots
         .as_ref()
         .ok_or_else(|| io::Error::other("missing sealed snapshots"))?;
-    let input = snapshot
-        .stdin
-        .as_ref()
-        .map(|s| s.as_fd().as_raw_fd())
-        .or_else(|| {
-            request
-                .prepared
-                .as_ref()
-                .and_then(|p| p.null_stdin.as_ref().map(AsRawFd::as_raw_fd))
-        })
-        .ok_or_else(|| io::Error::other("missing stdin"))?;
-    let n = request.rights.len();
-    if n < 2 {
-        return Err(io::Error::other("missing output rights"));
-    }
+    let [stdin, stdout, stderr] = retained_stdio(request)?;
     eligible(&owner.job)?;
     let operation = || {
         if owner
@@ -380,9 +424,9 @@ fn spawn(owner: &mut PreparedJob) -> io::Result<Spawned> {
         }
         request.check()?;
         let fds = [
-            input,
-            request.rights[n - 2].as_raw_fd(),
-            request.rights[n - 1].as_raw_fd(),
+            stdin,
+            stdout,
+            stderr,
             snapshot.executable.as_fd().as_raw_fd(),
         ];
         if let Some(process) = &request.process {
@@ -403,7 +447,11 @@ fn spawn(owner: &mut PreparedJob) -> io::Result<Spawned> {
                 .spawn_checkpoint(
                     owner.cgroup.as_ref().expect("prepared cgroup").fd(),
                     fds,
-                    snapshot.executable.needs_checkpoint(),
+                    snapshot.executable.needs_checkpoint()
+                        || request
+                            .host_profile
+                            .as_ref()
+                            .is_some_and(|p| p.custom_domain.is_some()),
                 )
                 .map(Spawned::Child)
         }
@@ -469,5 +517,59 @@ pub(crate) fn prepare_job(
             error.owner,
             format!("job cgroup setup failed: {}", error.error),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::OpenOptions, process::Command};
+
+    #[test]
+    fn exec_stdio_requires_the_same_open_file_descriptions() {
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")
+                .unwrap()
+        };
+        let files = [open(), open(), open()];
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(files[0].try_clone().unwrap())
+            .stdout(files[1].try_clone().unwrap())
+            .stderr(files[2].try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let expected = files.each_ref().map(AsRawFd::as_raw_fd);
+        let mut substituted = expected;
+        let same_inode = open();
+        substituted[1] = same_inode.as_raw_fd();
+        let child_pid = child.id() as i32;
+        let comparison = crate::transport::same_open_file_description(expected[0], child_pid, 0);
+        let valid = verify_stdio(child_pid, expected, || Ok(()));
+        let replaced = verify_stdio(child_pid, substituted, || Ok(()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        match comparison {
+            Ok(true) => {}
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
+                    && std::env::var_os("SIGRUND_TEST_REQUIRE_KCMP").is_none() =>
+            {
+                assert!(valid.is_err(), "stdio verification must fail closed");
+                eprintln!(
+                    "skipping descriptor identity assertions: KCMP_FILE unavailable: {error}"
+                );
+                return;
+            }
+            result => panic!("KCMP_FILE could not match inherited stdin: {result:?}"),
+        }
+        valid.unwrap();
+        assert_eq!(
+            replaced.unwrap_err().to_string(),
+            "stdio fd 1 changed during exec"
+        );
     }
 }

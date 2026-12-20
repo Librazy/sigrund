@@ -72,6 +72,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
+        env:
+          SIGRUND_TEST_REQUIRE_KCMP: "1"
         run: cargo test --workspace --locked -- --test-threads=1
 
   msrv:

@@ -664,7 +664,17 @@ impl Connection {
             let context = context.clone();
             let budget = budget.clone();
             let gid = self.peer.gid;
-            let _=log.try_send(serde_json::json!({"event":"CLIENT_HELLO_VALIDATED","exec_id":self.exec_id,"request_mode":self.mode,"requester_uid":self.peer.uid,"requester_gid":self.peer.gid}).to_string());
+            let _ = log.try_send(
+                serde_json::json!({
+                    "event": "CLIENT_HELLO_VALIDATED",
+                    "exec_id": self.exec_id,
+                    "request_mode": self.mode,
+                    "requester_pid": self.peer.pid,
+                    "requester_uid": self.peer.uid,
+                    "requester_gid": self.peer.gid,
+                })
+                .to_string(),
+            );
             lease.continue_on_worker(move |r| preparation::prepare(r, &context, &budget, gid));
         }
         Ok(())
@@ -957,6 +967,19 @@ impl ForegroundDaemon {
         authorization_only: bool,
     ) -> io::Result<Self> {
         config.validate().map_err(|e| invalid(e.to_string()))?;
+        let require_stdio_identity = config
+            .host_profiles
+            .iter()
+            .any(|profile| profile.custom_domain.is_some())
+            || config
+                .namespace_profiles
+                .iter()
+                .any(|profile| profile.custom_domain.is_some());
+        if authorization_only && require_stdio_identity {
+            return Err(invalid(
+                "custom SELinux profiles require execution startup probes",
+            ));
+        }
         if authorization_only
             && config
                 .namespace_profiles
@@ -1027,7 +1050,9 @@ impl ForegroundDaemon {
                 )
                 .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
             target_budget
-                .with_transient_fd_copies(0, || crate::execution::startup_probe(&layout))
+                .with_transient_fd_copies(0, || {
+                    crate::execution::startup_probe_with_stdio(&layout, require_stdio_identity)
+                })
                 .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))??;
             resources.execution = Some(layout);
         }

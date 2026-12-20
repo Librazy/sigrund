@@ -121,7 +121,7 @@ impl NamespacePayload {
             || self.argv.is_empty()
             || !self.cwd.starts_with('/')
             || (self.constraints.is_admin() && self.enter_mask & (1 << 6) != 0)
-            || (self.constraints.workload().is_some() && !self.producer_guard)
+            || (self.constraints.workload_context().is_some() && !self.producer_guard)
         {
             return Err(io::Error::other("unsupported namespace launcher payload"));
         }
@@ -196,8 +196,8 @@ pub fn namespace_launcher_main() -> io::Result<()> {
     let cwd = CString::new(payload.cwd).map_err(io::Error::other)?;
     let workload_context = payload
         .constraints
-        .workload()
-        .map(|policy| CString::new(policy.context()).expect("static context"));
+        .workload_context()
+        .map(|context| CString::new(context).expect("validated context"));
     let mut group_check = vec![0; payload.groups.len()];
     let spec = ChildSpec {
         input: 10,
@@ -459,9 +459,9 @@ impl PreparedChild {
         profile
             .validate_execution_uid(self.uid)
             .map_err(io::Error::other)?;
-        if let Some(policy) = profile.workload {
-            crate::lsm::check_workload(policy)?;
-            self.workload_context = Some(CString::new(policy.context()).expect("static context"));
+        if let Some(context) = profile.workload_context() {
+            crate::lsm::check_context()?;
+            self.workload_context = Some(CString::new(context).expect("validated context"));
         }
         Ok(())
     }
@@ -830,6 +830,13 @@ pub fn classify_sync(bytes: &[u8], eof: bool) -> SyncOutcome {
 /// The child always exits inside its new namespaces; parent mounts are never
 /// modified and no weaker-flags fallback exists.
 pub fn startup_probe(layout: &CgroupLayout) -> io::Result<()> {
+    startup_probe_with_stdio(layout, false)
+}
+
+pub(crate) fn startup_probe_with_stdio(
+    layout: &CgroupLayout,
+    require_stdio_identity: bool,
+) -> io::Result<()> {
     TRACE_AVAILABLE.store(false, std::sync::atomic::Ordering::Release);
     let id = sigrund_core::crypto::new_uuidv7().to_string();
     let cgroup = layout.create_job(&id, 67_108_864, 0, 32)?;
@@ -892,6 +899,7 @@ pub fn startup_probe(layout: &CgroupLayout) -> io::Result<()> {
             let _ = unsafe { libc::write(gate.as_raw_fd(), b"x".as_ptr().cast(), 1) };
         }
         drop(gate);
+        let mut stdio_check = None;
         if tracing {
             loop {
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -912,6 +920,22 @@ pub fn startup_probe(layout: &CgroupLayout) -> io::Result<()> {
                             != (libc::SIGTRAP | (libc::PTRACE_EVENT_EXEC << 8))
                     {
                         return Err(io::Error::other("unexpected startup trace stop"));
+                    }
+                    if require_stdio_identity {
+                        let comparison = crate::transport::same_open_file_description(
+                            null.as_raw_fd(),
+                            child.pid,
+                            0,
+                        );
+                        stdio_check = Some(match comparison {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(io::Error::other(
+                                "startup KCMP_FILE probe found a different stdin description",
+                            )),
+                            Err(error) => Err(io::Error::other(format!(
+                                "custom SELinux profiles require KCMP_FILE for exec stdio: {error}"
+                            ))),
+                        });
                     }
                     release_checkpoint(child.pid)?;
                     let status = std::fs::read_to_string("/proc/self/status")?;
@@ -991,6 +1015,18 @@ pub fn startup_probe(layout: &CgroupLayout) -> io::Result<()> {
             return Err(io::Error::other(format!(
                 "startup clone/mount probe failed: {outcome:?}"
             )));
+        }
+        // Report an unavailable comparison only after the probe child has
+        // been released and reaped.
+        if require_stdio_identity {
+            stdio_check.ok_or_else(|| {
+                io::Error::other("custom SELinux profiles require a stopped exec probe child")
+            })??;
+            if !trace_available() {
+                return Err(io::Error::other(
+                    "custom SELinux profiles require CAP_SYS_PTRACE for exec verification",
+                ));
+            }
         }
         Ok(())
     })();
