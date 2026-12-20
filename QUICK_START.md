@@ -65,7 +65,7 @@ Choose a passphrase when prompted. Edit the two TOML files before continuing:
 | --- | --- |
 | `config.toml` | Enable the existing commented `[mvp]` table and set `approval_signer_id = "quickstart-root"`. Set `executable_trust_models = ["digest_memfd"]` and `csr_allowed_executable_dirs = ["/usr/bin"]`. Keep the supplied `host-baseline` profile unchanged. |
 | `config.toml`, `[[host_rules]]` | Set `requester_uids` to the numeric UID printed above, `target_uids = [0]`, `target_gids = [0]`, `supplementary_gids = []`, and `cross_owner = true`. Keep the supplied profile digest. |
-| `signers.toml`, `[[signers]]` | Set `signer_id = "quickstart-root"`, `type = "ssh-ed25519"`, and `public_key` to the complete public-key line printed above. Set both `require_user_presence` and `require_user_verification` to `false` for this software key. |
+| `signers.toml`, `[[signers]]` | Set `signer_id = "quickstart-root"`, `type = "ssh-ed25519"`, and `public_key` to the complete public-key line printed above. Set both `require_user_presence` and `require_user_verification` to `false` for this software key. Keep `passphrase_cache_ttl_secs = 0` to prompt on every approval, or set `1`–`86400` to cache the unlocked key in `memfd_secret` (falling back to the process kernel keyring). |
 | `signers.toml`, `[[signers]]` | Set `allowed_requester_uids` to the requester's numeric UID, `allowed_target_uids = [0]`, `allowed_target_gids = [0]`, `allowed_supplementary_gids = []`, `allowed_capabilities = []`, `allowed_modes = ["one_time"]`, and `allowed_executable_dirs = ["/usr/bin"]`. |
 | `signers.toml`, `[[signers.host_rules]]` | Match the daemon's host rule, including requester UID, target IDs, empty groups, profile digest and `cross_owner = true`. |
 

@@ -10,11 +10,11 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sigrund_core::{
     approval::{ApprovalRequest, ApprovalResponse},
-    config::{SignerConfig, SignerPolicyFile},
+    config::{MAX_PASSPHRASE_CACHE_TTL_SECS, SignerConfig, SignerPolicyFile},
     crypto::{WARRANT_PAYLOAD_TYPE, pae, verify_ssh_signature},
     warrant::{CanonicalWarrant, Csr},
 };
-use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey, SshSig, encoding::Encode};
+use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig, encoding::Encode};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -124,12 +124,13 @@ fn run_with(args: &ApprovalArgs, tui: bool) -> io::Result<u8> {
             "approver requires UID 0",
         ));
     }
+    crate::secret_signer::harden_process()?;
     let identity = args
         .identity
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--identity is required"))?;
     let tty = open_tty(&args.tty)?;
-    let credentials = Credentials::load(&args.signers, identity)?;
+    let mut credentials = Credentials::load(&args.signers, identity)?;
     let signals = if tui {
         Signals::for_approval_tui()?
     } else {
@@ -146,7 +147,7 @@ fn run_with(args: &ApprovalArgs, tui: bool) -> io::Result<u8> {
     loop {
         let error = match watch_broker(
             &tty,
-            &credentials,
+            &mut credentials,
             &socket,
             &signals,
             &args.epoch_file,
@@ -161,7 +162,14 @@ fn run_with(args: &ApprovalArgs, tui: bool) -> io::Result<u8> {
         let _ = socket.shutdown(std::net::Shutdown::Both);
         drop(socket);
         frontend.reconnecting(&tty, &error)?;
-        let Some(connected) = reconnect_broker(&args.socket, &signals, &tty, frontend)? else {
+        let Some(connected) = reconnect_broker(
+            &args.socket,
+            &signals,
+            &tty,
+            &mut credentials.cache,
+            frontend,
+        )?
+        else {
             return Ok(0);
         };
         socket = connected;
@@ -172,6 +180,7 @@ struct Credentials {
     identity: File,
     signers: SignerPolicyFile,
     public: PublicKey,
+    cache: crate::secret_signer::PassphraseCache,
 }
 
 impl Credentials {
@@ -181,26 +190,40 @@ impl Credentials {
         check_root_metadata(&identity_file, false, None)?;
         let mut bytes = Vec::new();
         (&identity_file).take(1_048_577).read_to_end(&mut bytes)?;
-        if bytes.len() > 1_048_576 {
-            return Err(invalid("SSH identity exceeds size bound"));
-        }
-        let public = match PublicKey::from_openssh(
-            std::str::from_utf8(&bytes).map_err(|_| invalid("SSH identity is not UTF-8"))?,
-        ) {
-            Ok(public) => public,
-            Err(_) => {
-                if identity_file.metadata()?.mode() & 0o077 != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "private SSH identity must be private to root",
-                    ));
-                }
-                let private = PrivateKey::from_openssh(&bytes)
-                    .map_err(|_| invalid("invalid SSH identity"))?;
-                private.public_key().clone()
+        let parsed = (|| -> io::Result<(PublicKey, crate::secret_signer::EncryptedState)> {
+            if bytes.len() > 1_048_576 {
+                return Err(invalid("SSH identity exceeds size bound"));
             }
-        };
-        bytes.fill(0);
+            match PublicKey::from_openssh(
+                std::str::from_utf8(&bytes).map_err(|_| invalid("SSH identity is not UTF-8"))?,
+            ) {
+                Ok(public) => Ok((public, crate::secret_signer::EncryptedState::NotEncrypted)),
+                Err(_) => {
+                    if identity_file.metadata()?.mode() & 0o077 != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "private SSH identity must be private to root",
+                        ));
+                    }
+                    let private = PrivateKey::from_openssh(&bytes)
+                        .map_err(|_| invalid("invalid SSH identity"))?;
+                    let encrypted =
+                        crate::secret_signer::EncryptedIdentity::classify_openssh(&bytes, &private);
+                    Ok((private.public_key().clone(), encrypted))
+                }
+            }
+        })();
+        crate::secret_signer::volatile_zero(&mut bytes);
+        let (public, encrypted) = parsed?;
+        if let crate::secret_signer::EncryptedState::Unsupported(ref reason) = encrypted
+            && signers.signers.iter().any(|s| {
+                s.passphrase_cache_ttl_secs > 0
+                    && PublicKey::from_openssh(&s.public_key)
+                        .is_ok_and(|k| k.key_data() == public.key_data())
+            })
+        {
+            return Err(invalid(reason.clone()));
+        }
         // This descriptor's open description is shared with the helper. Rewind it
         // before use and inherit only this deliberate identity handle.
         if unsafe { libc::lseek(identity_file.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
@@ -210,6 +233,7 @@ impl Credentials {
             identity: identity_file,
             signers,
             public,
+            cache: crate::secret_signer::PassphraseCache::new(encrypted),
         })
     }
 }
@@ -225,13 +249,22 @@ fn recoverable_connection_error(error: &io::Error) -> bool {
     )
 }
 
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn reconnect_broker(
     path: &Path,
     signals: &Signals,
     tty: &File,
+    cache: &mut crate::secret_signer::PassphraseCache,
     frontend: &mut dyn Frontend,
 ) -> io::Result<Option<UnixStream>> {
     loop {
+        cache.evict_expired();
         if signals.next()?.is_some() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -241,7 +274,8 @@ fn reconnect_broker(
             event(signals.fd.as_raw_fd(), libc::POLLIN),
             event(tty.as_raw_fd(), frontend.tty_events()),
         ];
-        poll(&mut events, None)?;
+        poll(&mut events, cache.next_expiry())?;
+        cache.evict_expired();
         check_terminal_event(events[1])?;
         if signals.next()?.is_some() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -407,7 +441,7 @@ impl Frontend for Text {
 
 fn watch_broker(
     tty: &File,
-    credentials: &Credentials,
+    credentials: &mut Credentials,
     socket: &UnixStream,
     signals: &Signals,
     epoch_file: &Path,
@@ -416,6 +450,7 @@ fn watch_broker(
     loop {
         let mut reader = ApprovalReader::default();
         let request = loop {
+            credentials.cache.evict_expired();
             if signals.next()?.is_some() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -430,7 +465,11 @@ fn watch_broker(
                 event(signals.fd.as_raw_fd(), libc::POLLIN),
                 event(tty.as_raw_fd(), frontend.tty_events()),
             ];
-            poll(&mut events, reader.deadline())?;
+            poll(
+                &mut events,
+                earliest_deadline(reader.deadline(), credentials.cache.next_expiry()),
+            )?;
+            credentials.cache.evict_expired();
             check_terminal_event(events[2])?;
         };
         let deadline = Instant::now() + Duration::from_millis(request.remaining_ms.into());
@@ -496,15 +535,36 @@ fn watch_broker(
             deadline,
         };
         let decision = frontend.review(tty, &review, &exchange)?;
-        let Some(response) = respond(&review, decision, &exchange, frontend, |check| {
-            sign_payload(
-                &credentials.identity,
-                tty,
-                signer,
-                review.csr.as_bytes(),
-                check,
-            )
-        })?
+        let default_identity = &credentials.identity;
+        let cache = &mut credentials.cache;
+        let Some(response) = respond_with_warm(
+            &review,
+            decision,
+            &exchange,
+            frontend,
+            |warm_only, check| {
+                if warm_only {
+                    return cache.try_sign_warm(signer, review.csr.as_bytes(), check);
+                }
+                cache
+                    .sign_interactive(
+                        tty,
+                        signer,
+                        review.csr.as_bytes(),
+                        check,
+                        |override_fd, inner_check| {
+                            sign_payload(
+                                override_fd.unwrap_or(default_identity),
+                                tty,
+                                signer,
+                                review.csr.as_bytes(),
+                                inner_check,
+                            )
+                        },
+                    )
+                    .map(Some)
+            },
+        )?
         else {
             return Ok(());
         };
@@ -565,8 +625,13 @@ fn open_tty(path: &Path) -> io::Result<File> {
 
 fn load_signers(path: &Path) -> io::Result<SignerPolicyFile> {
     let bytes = read_root_file(path, None, 1_048_576)?;
-    let signers = SignerPolicyFile::from_toml(&bytes).map_err(|e| invalid(e.to_string()))?;
+    parse_signers(&bytes)
+}
+
+fn parse_signers(bytes: &[u8]) -> io::Result<SignerPolicyFile> {
+    let signers = SignerPolicyFile::from_toml(bytes).map_err(|e| invalid(e.to_string()))?;
     let mut seen = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
     for signer in &signers.signers {
         if !seen.insert(&signer.signer_id)
             || signer.signer_id.is_empty()
@@ -578,13 +643,22 @@ fn load_signers(path: &Path) -> io::Result<SignerPolicyFile> {
         }
         let key = PublicKey::from_openssh(&signer.public_key)
             .map_err(|_| invalid("invalid SSH signer public key"))?;
-        if !matches!(
-            (signer.signature_type.as_str(), key.algorithm()),
-            ("ssh-ed25519", Algorithm::Ed25519) | ("sk-ssh-ed25519", Algorithm::SkEd25519)
-        ) || (signer.signature_type == "ssh-ed25519"
+        let ed_key = match (signer.signature_type.as_str(), key.key_data()) {
+            ("ssh-ed25519", ssh_key::public::KeyData::Ed25519(ed)) => Some(ed.0),
+            ("sk-ssh-ed25519", ssh_key::public::KeyData::SkEd25519(sk)) => Some(sk.public_key().0),
+            _ => None,
+        };
+        let Some(ed_key) = ed_key else {
+            return Err(invalid("unsupported SSH signer policy"));
+        };
+        if (signer.signature_type == "ssh-ed25519"
             && (signer.require_user_presence || signer.require_user_verification))
+            || signer.passphrase_cache_ttl_secs > MAX_PASSPHRASE_CACHE_TTL_SECS
         {
             return Err(invalid("unsupported SSH signer policy"));
+        }
+        if !seen_keys.insert(ed_key) {
+            return Err(invalid("duplicate SSH signer public key"));
         }
     }
     Ok(signers)
@@ -685,12 +759,30 @@ pub(crate) fn discard_confirmation_input(tty: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn respond(
     review: &Review,
     decision: Decision,
     exchange: &Exchange<'_>,
     frontend: &mut dyn Frontend,
     sign: impl FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<String>,
+) -> io::Result<Option<ApprovalResponse>> {
+    let mut sign = Some(sign);
+    respond_with_warm(review, decision, exchange, frontend, |warm_only, check| {
+        if warm_only {
+            Ok(None)
+        } else {
+            (sign.take().expect("single interactive sign"))(check).map(Some)
+        }
+    })
+}
+
+fn respond_with_warm(
+    review: &Review,
+    decision: Decision,
+    exchange: &Exchange<'_>,
+    frontend: &mut dyn Frontend,
+    mut sign: impl FnMut(bool, &dyn Fn() -> io::Result<()>) -> io::Result<Option<String>>,
 ) -> io::Result<Option<ApprovalResponse>> {
     let refused = |reason: &str| ApprovalResponse::Rejected {
         exec_id: review.exec_id.clone(),
@@ -710,38 +802,43 @@ fn respond(
         frontend.warrant_invalid();
         return Ok(Some(refused("warrant expired while awaiting confirmation")));
     }
-    if let Err(error) = frontend.before_signing(review, exchange) {
-        if !WarrantExpired::matches(&error) {
-            return Err(error);
+    let signature = match sign(true, &|| exchange.check())? {
+        Some(signature) => signature,
+        None => {
+            if let Err(error) = frontend.before_signing(review, exchange) {
+                if !WarrantExpired::matches(&error) {
+                    return Err(error);
+                }
+                frontend.warrant_invalid();
+                return Ok(Some(refused("warrant expired before signing")));
+            }
+            if !valid_now(&review.csr) {
+                frontend.warrant_invalid();
+                return Ok(Some(refused("warrant expired before signing")));
+            }
+            // Only frontends that can safely take back the passphrase terminal can
+            // cancel an active prompt for warrant expiry. Always check before approval.
+            let cancel_on_expiry = frontend.cancel_signing_on_warrant_expiry();
+            let invalid_during_signing = std::cell::Cell::new(false);
+            let signature = sign(false, &|| {
+                exchange.check()?;
+                if cancel_on_expiry && !valid_now(&review.csr) {
+                    invalid_during_signing.set(true);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            });
+            if invalid_during_signing.get() {
+                frontend.signing_interrupted();
+                frontend.warrant_invalid();
+                return Ok(Some(refused("warrant expired while signing")));
+            }
+            if signature.as_ref().is_err_and(recoverable_connection_error) {
+                frontend.signing_interrupted();
+            }
+            signature?.ok_or_else(|| invalid("missing SSH signature"))?
         }
-        frontend.warrant_invalid();
-        return Ok(Some(refused("warrant expired before signing")));
-    }
-    if !valid_now(&review.csr) {
-        frontend.warrant_invalid();
-        return Ok(Some(refused("warrant expired before signing")));
-    }
-    // Only frontends that can safely take back the passphrase terminal can
-    // cancel an active prompt for warrant expiry. Always check before approval.
-    let cancel_on_expiry = frontend.cancel_signing_on_warrant_expiry();
-    let invalid_during_signing = std::cell::Cell::new(false);
-    let signature = sign(&|| {
-        exchange.check()?;
-        if cancel_on_expiry && !valid_now(&review.csr) {
-            invalid_during_signing.set(true);
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(())
-    });
-    if invalid_during_signing.get() {
-        frontend.signing_interrupted();
-        frontend.warrant_invalid();
-        return Ok(Some(refused("warrant expired while signing")));
-    }
-    if signature.as_ref().is_err_and(recoverable_connection_error) {
-        frontend.signing_interrupted();
-    }
-    let signature = signature?;
+    };
     if !valid_now(&review.csr) {
         frontend.warrant_invalid();
         return Ok(Some(refused("warrant expired while signing")));
@@ -1308,12 +1405,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (identity, signer) = identity(directory.path(), "operator");
         let public = PublicKey::from_openssh(&signer.public_key).unwrap();
-        let credentials = Credentials {
+        let mut credentials = Credentials {
             identity,
             public,
             signers: SignerPolicyFile {
                 signers: vec![signer],
             },
+            cache: crate::secret_signer::PassphraseCache::new(
+                crate::secret_signer::EncryptedState::NotEncrypted,
+            ),
         };
         let (socket, peer) = UnixStream::pair().unwrap();
         let signals = Signals::new().unwrap();
@@ -1327,7 +1427,7 @@ mod tests {
             });
             let error = watch_broker(
                 &tty,
-                &credentials,
+                &mut credentials,
                 &socket,
                 &signals,
                 directory.path(),
@@ -1618,7 +1718,7 @@ mod tests {
         for resume in [true, false] {
             let mut screen = crate::approval_tui::Screen::new(&tty);
             screen.idle(true).unwrap();
-            drain(&mut master);
+            let _ = drain_pty(&mut master);
             screen.before_signing(&review, &exchange).unwrap();
             let handoff = String::from_utf8(drain(&mut master)).unwrap();
             let (_, signing) = handoff.split_once("\x1b[?1049l").unwrap();
@@ -2150,5 +2250,551 @@ mod tests {
             quote("\"\\\n\x1b\u{202e}λ"),
             "\"\\\"\\\\\\u{000A}\\u{001B}\\u{202E}\\u{03BB}\""
         );
+    }
+
+    fn drain_pty(master: &mut File) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let _ = master.read_to_end(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn tui_warm_passphrase_cache_skips_screen_handoff_and_handles_interrupts() {
+        let drain = drain_pty;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("cached-ed25519");
+        assert!(
+            Command::new("/usr/bin/ssh-keygen")
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-a",
+                    "2",
+                    "-N",
+                    "tui-cache-secret",
+                    "-f",
+                ])
+                .arg(&key_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let key_bytes = fs::read(&key_path).unwrap();
+        let parsed_priv = PrivateKey::from_openssh(&key_bytes).unwrap();
+        let mut signer =
+            SignerPolicyFile::from_toml(include_bytes!("../../../config/signers.toml.example"))
+                .unwrap()
+                .signers
+                .remove(0);
+        signer.signature_type = "ssh-ed25519".into();
+        signer.public_key = fs::read_to_string(dir.path().join("cached-ed25519.pub")).unwrap();
+        signer.require_user_presence = false;
+        signer.require_user_verification = false;
+        signer.passphrase_cache_ttl_secs = 60;
+
+        for policy in [
+            crate::secret_signer::BackendPolicy::Auto,
+            crate::secret_signer::BackendPolicy::ForceKeyring,
+        ] {
+            let encrypted =
+                crate::secret_signer::EncryptedIdentity::classify_openssh(&key_bytes, &parsed_priv);
+            let mut cache = crate::secret_signer::PassphraseCache::with_policy(encrypted, policy);
+            let (mut master, tty) = terminal();
+            nonblocking(master.as_raw_fd()).unwrap();
+            nonblocking(tty.as_raw_fd()).unwrap();
+            let size = libc::winsize {
+                ws_row: 15,
+                ws_col: 60,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            assert_eq!(
+                unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+                0
+            );
+            let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut original) },
+                0
+            );
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let signals = Signals::new().unwrap();
+            let exchange = Exchange {
+                socket: &socket,
+                signals: &signals,
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let review1 = Review {
+                exec_id: "0192d8f4-7c1b-7000-8a01-9f8b3c4d5e6f".into(),
+                signer_id: signer.signer_id.clone(),
+                csr: approval_test_warrant(now),
+                details: "First fixture".into(),
+                target: ReviewTarget::Host,
+                full_host_root: false,
+                constraints: serde_json::json!({}),
+                host_credentials: None,
+            };
+            let review2 = Review {
+                exec_id: "0193d8f4-7c1b-7000-8a01-9f8b3c4d5e6f".into(),
+                signer_id: signer.signer_id.clone(),
+                csr: approval_test_warrant(now - 1),
+                details: "Second fixture".into(),
+                target: ReviewTarget::Host,
+                full_host_root: false,
+                constraints: serde_json::json!({}),
+                host_credentials: None,
+            };
+
+            let mut screen = crate::approval_tui::Screen::new(&tty);
+            screen.idle(true).unwrap();
+            let _ = drain_pty(&mut master);
+
+            // Cold unlock: leaves alternate screen and prompts once on TTY.
+            let (resp1, mut cold_output) = std::thread::scope(|scope| {
+                let operator = scope.spawn(|| {
+                    let mut seen = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !seen
+                        .windows(b"Enter passphrase: ".len())
+                        .any(|w| w == b"Enter passphrase: ")
+                    {
+                        assert!(Instant::now() < deadline);
+                        seen.extend(drain_pty(&mut master));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    master.write_all(b"tui-cache-secret\n").unwrap();
+                    seen
+                });
+                let res = respond_with_warm(
+                    &review1,
+                    Decision::Approve,
+                    &exchange,
+                    &mut screen,
+                    |warm_only, check| {
+                        if warm_only {
+                            cache.try_sign_warm(&signer, review1.csr.as_bytes(), check)
+                        } else {
+                            cache
+                                .sign_interactive(
+                                    &tty,
+                                    &signer,
+                                    review1.csr.as_bytes(),
+                                    check,
+                                    |_, _| panic!("unexpected ssh-keygen fallback"),
+                                )
+                                .map(Some)
+                        }
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let seen = operator.join().unwrap();
+                (res, seen)
+            });
+            cold_output.extend(drain(&mut master));
+            let cold_text = String::from_utf8_lossy(&cold_output);
+            assert!(cold_text.contains("\x1b[?1049l"));
+            assert!(cold_text.contains("Enter passphrase: "));
+            assert!(!cold_text.contains("tui-cache-secret"));
+            match resp1 {
+                ApprovalResponse::Approved { dsse_envelope, .. } => {
+                    verify_ssh_signature(
+                        "ssh-ed25519",
+                        &signer.public_key,
+                        &dsse_envelope.signatures[0].sig,
+                        WARRANT_PAYLOAD_TYPE,
+                        review1.csr.as_bytes(),
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                }
+                other => panic!("expected Approved, got {other:?}"),
+            }
+
+            screen.decision_sent();
+            screen.idle(true).unwrap();
+            let _ = drain_pty(&mut master);
+
+            // Warm cache: signs without leaving alternate screen or prompting.
+            let resp2 = respond_with_warm(
+                &review2,
+                Decision::Approve,
+                &exchange,
+                &mut screen,
+                |warm_only, check| {
+                    if warm_only {
+                        cache.try_sign_warm(&signer, review2.csr.as_bytes(), check)
+                    } else {
+                        panic!("warm cache should not enter interactive signing")
+                    }
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let warm_output = drain(&mut master);
+            let warm_text = String::from_utf8_lossy(&warm_output);
+            assert!(!warm_text.contains("\x1b[?1049l"));
+            assert!(!warm_text.contains("Enter passphrase"));
+            match resp2 {
+                ApprovalResponse::Approved { dsse_envelope, .. } => {
+                    verify_ssh_signature(
+                        "ssh-ed25519",
+                        &signer.public_key,
+                        &dsse_envelope.signatures[0].sig,
+                        WARRANT_PAYLOAD_TYPE,
+                        review2.csr.as_bytes(),
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                }
+                other => panic!("expected Approved, got {other:?}"),
+            }
+
+            drop(screen);
+            let mut restored = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut restored) },
+                0
+            );
+            assert_eq!(restored.c_lflag, original.c_lflag);
+
+            // Interrupted cold prompt activates Ctrl+R lock and leaves cache empty.
+            let encrypted =
+                crate::secret_signer::EncryptedIdentity::classify_openssh(&key_bytes, &parsed_priv);
+            let mut cold_cache =
+                crate::secret_signer::PassphraseCache::with_policy(encrypted, policy);
+            let mut screen = crate::approval_tui::Screen::new(&tty);
+            screen.idle(true).unwrap();
+            let _ = drain_pty(&mut master);
+            let err = {
+                let state = std::cell::RefCell::new((&mut master, Vec::new()));
+                respond_with_warm(
+                    &review1,
+                    Decision::Approve,
+                    &exchange,
+                    &mut screen,
+                    |warm_only, check| {
+                        if warm_only {
+                            cold_cache.try_sign_warm(&signer, review1.csr.as_bytes(), check)
+                        } else {
+                            cold_cache
+                                .sign_interactive(
+                                    &tty,
+                                    &signer,
+                                    review1.csr.as_bytes(),
+                                    &|| {
+                                        check()?;
+                                        let (term, out) = &mut *state.borrow_mut();
+                                        out.extend(drain(term));
+                                        if out.ends_with(b"Enter passphrase: ") {
+                                            Err(io::ErrorKind::UnexpectedEof.into())
+                                        } else {
+                                            Ok(())
+                                        }
+                                    },
+                                    |_, _| unreachable!(),
+                                )
+                                .map(Some)
+                        }
+                    },
+                )
+                .unwrap_err()
+            };
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(cold_cache.active_backend().is_none());
+            screen.reconnecting(&tty, &err).unwrap();
+            let reconnect_text = String::from_utf8_lossy(&drain(&mut master)).into_owned();
+            assert!(reconnect_text.contains("Ctrl+R"));
+            drop(screen);
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut restored) },
+                0
+            );
+            assert_eq!(restored.c_lflag, original.c_lflag);
+        }
+    }
+
+    #[test]
+    fn parse_signers_rejects_duplicate_public_keys_across_distinct_signer_ids() {
+        let ed_a = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey([0x11; 32]))
+            .to_openssh()
+            .unwrap();
+        let ed_b = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey([0x22; 32]))
+            .to_openssh()
+            .unwrap();
+        let sk_a = ssh_key::PublicKey::from(ssh_key::public::SkEd25519::new(
+            ssh_key::public::Ed25519PublicKey([0x11; 32]),
+            "ssh:",
+        ))
+        .to_openssh()
+        .unwrap();
+
+        let example = include_str!("../../../config/signers.toml.example");
+        let stanza = |id: &str, ty: &str, pk: &str| {
+            example
+                .replace("mandator-alice-yubikey", id)
+                .replace("type = \"sk-ssh-ed25519\"", &format!("type = {ty:?}"))
+                .replace(
+                    "public_key = \"sk-ssh-ed25519@openssh.com AAAA...\"",
+                    &format!("public_key = {pk:?}"),
+                )
+                .replace(
+                    "require_user_presence = true",
+                    "require_user_presence = false",
+                )
+        };
+        let render = |id1: &str, ty1: &str, pk1: &str, id2: &str, ty2: &str, pk2: &str| {
+            format!("{}\n{}", stanza(id1, ty1, pk1), stanza(id2, ty2, pk2))
+        };
+
+        let distinct = render(
+            "operator-a",
+            "ssh-ed25519",
+            &format!("{ed_a} alice"),
+            "operator-b",
+            "ssh-ed25519",
+            &format!("{ed_b} bob"),
+        );
+        assert_eq!(parse_signers(distinct.as_bytes()).unwrap().signers.len(), 2);
+
+        let same_ed_diff_comment = render(
+            "operator-a",
+            "ssh-ed25519",
+            &format!("{ed_a} alice"),
+            "operator-b",
+            "ssh-ed25519",
+            &format!("{ed_a} bob-alias"),
+        );
+        let err = parse_signers(same_ed_diff_comment.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate SSH signer public key"),
+            "unexpected error: {err}"
+        );
+
+        let ed_and_sk_collision = render(
+            "operator-a",
+            "ssh-ed25519",
+            &ed_a,
+            "operator-sk",
+            "sk-ssh-ed25519",
+            &sk_a,
+        );
+        let err = parse_signers(ed_and_sk_collision.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate SSH signer public key"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn warrant_expiry_during_secret_passphrase_prompt_rejects_and_restores_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("expiring-ed25519");
+        assert!(
+            Command::new("/usr/bin/ssh-keygen")
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-a",
+                    "2",
+                    "-N",
+                    "expiry-secret",
+                    "-f",
+                ])
+                .arg(&key_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let key_bytes = fs::read(&key_path).unwrap();
+        let parsed_priv = PrivateKey::from_openssh(&key_bytes).unwrap();
+        let mut signer =
+            SignerPolicyFile::from_toml(include_bytes!("../../../config/signers.toml.example"))
+                .unwrap()
+                .signers
+                .remove(0);
+        signer.signature_type = "ssh-ed25519".into();
+        signer.public_key = fs::read_to_string(dir.path().join("expiring-ed25519.pub")).unwrap();
+        signer.require_user_presence = false;
+        signer.require_user_verification = false;
+        signer.passphrase_cache_ttl_secs = 60;
+
+        let ttl = approval_test_warrant(0).warrant().intent.policy.ttl_secs as i64;
+        let short_lived_csr = || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            approval_test_warrant(now + 1 - ttl)
+        };
+
+        // 1. TUI frontend proactively cancels the blocked secret_signer prompt on warrant expiry.
+        {
+            let (mut master, tty) = terminal();
+            nonblocking(master.as_raw_fd()).unwrap();
+            nonblocking(tty.as_raw_fd()).unwrap();
+            let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut original) },
+                0
+            );
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let signals = Signals::new().unwrap();
+            let exchange = Exchange {
+                socket: &socket,
+                signals: &signals,
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            let review = Review {
+                exec_id: "0194d8f4-7c1b-7000-8a01-9f8b3c4d5e6f".into(),
+                signer_id: signer.signer_id.clone(),
+                csr: short_lived_csr(),
+                details: "Expiring TUI fixture".into(),
+                target: ReviewTarget::Host,
+                full_host_root: false,
+                constraints: serde_json::json!({}),
+                host_credentials: None,
+            };
+            let encrypted =
+                crate::secret_signer::EncryptedIdentity::classify_openssh(&key_bytes, &parsed_priv);
+            let mut cache = crate::secret_signer::PassphraseCache::new(encrypted);
+            let mut screen = crate::approval_tui::Screen::new(&tty);
+            screen.idle(true).unwrap();
+            let _ = drain_pty(&mut master);
+
+            let resp = respond_with_warm(
+                &review,
+                Decision::Approve,
+                &exchange,
+                &mut screen,
+                |warm_only, check| {
+                    if warm_only {
+                        cache.try_sign_warm(&signer, review.csr.as_bytes(), check)
+                    } else {
+                        cache
+                            .sign_interactive(
+                                &tty,
+                                &signer,
+                                review.csr.as_bytes(),
+                                check,
+                                |_, _| unreachable!(),
+                            )
+                            .map(Some)
+                    }
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Some(ApprovalResponse::Rejected { ref reason, .. })
+                        if reason == "warrant expired while signing"
+                ),
+                "unexpected TUI expiry response: {resp:?}"
+            );
+            assert!(cache.active_backend().is_none());
+            drop(screen);
+            let mut restored = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut restored) },
+                0
+            );
+            assert_eq!(restored.c_lflag, original.c_lflag);
+        }
+
+        // 2. Text frontend rejects when the warrant expires while awaiting passphrase entry.
+        {
+            let (mut master, tty) = terminal();
+            nonblocking(master.as_raw_fd()).unwrap();
+            nonblocking(tty.as_raw_fd()).unwrap();
+            let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut original) },
+                0
+            );
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let signals = Signals::new().unwrap();
+            let exchange = Exchange {
+                socket: &socket,
+                signals: &signals,
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            let review = Review {
+                exec_id: "0195d8f4-7c1b-7000-8a01-9f8b3c4d5e6f".into(),
+                signer_id: signer.signer_id.clone(),
+                csr: short_lived_csr(),
+                details: "Expiring Text fixture".into(),
+                target: ReviewTarget::Host,
+                full_host_root: false,
+                constraints: serde_json::json!({}),
+                host_credentials: None,
+            };
+            let encrypted =
+                crate::secret_signer::EncryptedIdentity::classify_openssh(&key_bytes, &parsed_priv);
+            let mut cache = crate::secret_signer::PassphraseCache::new(encrypted);
+            let csr_clone = review.csr.clone();
+
+            let resp = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut seen = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !seen.ends_with(b"Enter passphrase: ") {
+                        assert!(Instant::now() < deadline);
+                        seen.extend(drain_pty(&mut master));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    while valid_now(&csr_clone) {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    master.write_all(b"expiry-secret\n").unwrap();
+                });
+                respond_with_warm(
+                    &review,
+                    Decision::Approve,
+                    &exchange,
+                    &mut Text,
+                    |warm_only, check| {
+                        if warm_only {
+                            cache.try_sign_warm(&signer, review.csr.as_bytes(), check)
+                        } else {
+                            cache
+                                .sign_interactive(
+                                    &tty,
+                                    &signer,
+                                    review.csr.as_bytes(),
+                                    check,
+                                    |_, _| unreachable!(),
+                                )
+                                .map(Some)
+                        }
+                    },
+                )
+                .unwrap()
+            });
+            assert!(
+                matches!(
+                    resp,
+                    Some(ApprovalResponse::Rejected { ref reason, .. })
+                        if reason == "warrant expired while signing"
+                ),
+                "unexpected Text expiry response: {resp:?}"
+            );
+            let mut restored = unsafe { std::mem::zeroed::<libc::termios>() };
+            assert_eq!(
+                unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut restored) },
+                0
+            );
+            assert_eq!(restored.c_lflag, original.c_lflag);
+        }
     }
 }

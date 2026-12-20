@@ -66,6 +66,15 @@ Pending input is discarded between prompts. Timeout/disconnect aborts the exchan
 and reconnects the watcher. Signals, TTY loss or trust failures stop it. OpenSSH
 signs DSSE PAE with namespace `sigrun.warrant.v3` and SHA-512 using a root-owned
 identity or root's agent; askpass is disabled and terminal state is restored.
+Setting `passphrase_cache_ttl_secs` (`1`–`86400`, default `0` disabled) on an
+SSH signer opts `sigrund-approve` and `sigrund-approve-tui` into bounded unlock
+caching without retaining the plaintext passphrase (each configured signer must
+use a distinct public key): software `ssh-ed25519` keys read, derive, cache
+(`PROT_NONE` while idle) and sign inside `memfd_secret` with a process-keyring
+(`KEY_SPEC_PROCESS_KEYRING`) fallback when `memfd_secret` is unavailable,
+skipping the TUI screen switch while warm; encrypted `sk-ssh-ed25519` files
+unwrap only the non-secret FIDO key handle into a sealed read-only `memfd` while
+keeping per-signature hardware presence/verification on the controlling TTY.
 Software/encrypted/agent fixtures do not establish physical FIDO support.
 
 Busy, absent-approver and failed thin requests retain the generic admission-based

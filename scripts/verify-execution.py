@@ -231,8 +231,8 @@ def root_tty_workflow(parent, binaries, evidence):
                                          '--tty', '/dev/tty', '--signers', str(fixture.base / 'signers'),
                                          '--identity', str(fixture.key), '--epoch-file', str(fixture.state / 'host-epoch.json')], stdin=slave, stdout=slave,
                                         stderr=errors, preexec_fn=controlling_tty)
-        wait_for(lambda: any('SOCKET_ADMITTED' in line and '"broker":true' in line
-                            for line in fixture.diagnostics.read_text().splitlines()), 'root approver attachment')
+        wait_for(lambda: any(r.get('event') == 'SOCKET_ADMITTED' and r.get('broker') is True
+                            for r in fixture.diagnostic_records()), 'root approver attachment')
         for full, approve in ((False, False), (False, True), (True, False), (True, True)):
             label = ('full-' if full else 'thin-') + ('approved' if approve else 'refused')
             status_path = directory / (label + '.status.jsonl')
