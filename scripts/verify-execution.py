@@ -241,7 +241,7 @@ def root_tty_workflow(parent, binaries, evidence):
                 command = [str(fixture.client_binary), '--socket', str(fixture.client),
                            '--target', 'host', '--security-profile', fixture.profile_id('digest_memfd'),
                            '--target-uid', '0', '--target-gid', '0', '--cwd', '/', '--status-fd', str(status.fileno())]
-                if full: command += ['--binding-bundle', str(fixture.export_binding())]
+                if not full: command += ['--thin-only']
                 command += ['--', str(fixture.commands / 'id'), '-u']
                 client = subprocess.Popen(command, preexec_fn=unprivileged, pass_fds=(status.fileno(),),
                                           cwd='/', stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

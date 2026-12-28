@@ -89,15 +89,22 @@ reads. See [interpreter guidance](docs/PRIVILEGED_INTERPRETERS.md).
 
 ## Host bindings and provisioning
 
-Full preparation/export requires an administrator-distributed binding bundle;
-`.context` contains no target records. Each immutable profile fixes one executable
-model. Insufficient local evidence preserves the same thin intent for ordinary
-submission; full-only/export fails locally. Signed mismatches never fall back.
+The `.context` endpoint (schema `"3.1"`) publishes configured host and namespace
+profile records, `csr_allowed_executable_dirs`, and live host `BindingBundle`s.
+Each immutable profile fixes one executable model and a capability ceiling;
+requests default to the selected profile's ceiling or narrow it to an explicit
+subset via `--capability` / `--no-capabilities`. On the host, `sigrun --target
+host` automatically uses the published bundle for local full CSR preparation
+unless `--thin-only` is given. When the caller runs in a different mount or
+namespace domain (such as a container) without `--binding-bundle`, `sigrun`
+submits thin intent quietly; if local evidence fails inside the host domain, it
+reports fallback and preserves thin intent, whereas `--full-only` / `--export-csr`
+fails locally. Signed mismatches never fall back.
 
 Provision a new, coherent v3 state/log set using `sigrundctl init-host --state-dir
 /var/lib/sigrund --log-path /var/log/sigrund/audit.jsonl`. Preserve the printed
-audit anchor privately and retain older state separately. Root exports a live host
-binding into a new mode-0600 file:
+audit anchor privately and retain older state separately. Root can also export a
+pinned live host binding into a new mode-0600 file for offline CSR export:
 
 ```sh
 sigrundctl target export-binding host --security-profile host-baseline \
@@ -105,13 +112,13 @@ sigrundctl target export-binding host --security-profile host-baseline \
   --output /root/host-baseline-binding.json
 ```
 
-Distribute that private target evidence deliberately to the intended requester,
-who selects it with `--binding-bundle PATH`. The client checks its host authority,
+When `--binding-bundle PATH` is supplied, the client uses that exact bundle
+rather than replacing it from `.context`, checking host authority,
 acquisition/profile digests and local root/namespace/mapping evidence. Public
-context cannot refresh a stale epoch; redemption rejects it. Restart invalidates
-all bindings and warrants, even unused/unexpired ones. Export a fresh bundle after
-restart or profile changes. See [package setup](packaging/README.md#configure-the-daemon)
-and [offline signing](#operator-lab).
+context never refreshes an explicit stale bundle; redemption rejects it. Restart
+invalidates all bindings and warrants, even unused/unexpired ones. See
+[package setup](packaging/README.md#configure-the-daemon) and
+[offline signing](#operator-lab).
 
 ## Namespace execution
 

@@ -928,6 +928,7 @@ pub struct ForegroundDaemon {
     context_listener: BoundSocket,
     _resources: StartupResources,
     host_target: Arc<crate::host_target::HostTarget>,
+    public_context: Arc<Vec<u8>>,
     _epoch_owner: Arc<crate::host_registry::EpochOwner>,
     _target_registry: Option<Arc<crate::target_registry::TargetRegistry>>,
     management: Option<crate::target_management::Management>,
@@ -1114,6 +1115,12 @@ impl ForegroundDaemon {
             .iter()
             .map(|profile| host_target.bundle(resources.host_id.clone(), profile.clone()))
             .collect::<io::Result<Vec<_>>>()?;
+        use sigrund_core::host::Record;
+        let public_context = Arc::new(
+            build_public_context(&config, &resources.host_id, bundles.clone())?
+                .canonical()
+                .map_err(|e| invalid(e.to_string()))?,
+        );
         let epoch_owner =
             crate::host_registry::EpochOwner::publish(&resources.state_directory, bundles)?;
         let target_registry = if config.namespace_profiles.is_empty() {
@@ -1163,6 +1170,7 @@ impl ForegroundDaemon {
             approval,
             _resources: resources,
             host_target,
+            public_context,
             _epoch_owner: epoch_owner,
             _target_registry: target_registry,
             management,
@@ -1187,30 +1195,7 @@ impl ForegroundDaemon {
             host_id: self._resources.host_id.clone(),
             signers: self._signers.clone(),
         });
-        use sigrund_core::protocol::{ContextFeatures, ContextLimits, PublicContext};
-        let public_context = Arc::new(serde_json::to_vec(&PublicContext {
-            version: "3.0".into(),
-            host_id: context.host_id.clone(),
-            policy_generation: 1,
-            executable_trust_models: self.config.executable_trust_models.clone(),
-            limits: ContextLimits {
-                max_executable_bytes: self.config.max_executable_bytes,
-                max_direct_digest_bytes: self.config.max_direct_digest_bytes,
-                direct_digest_timeout_ms: self.config.direct_digest_timeout_ms,
-                max_stdin_bytes: self.config.max_stdin_bytes,
-                max_ttl_secs: self.config.max_ttl_secs,
-                max_onetime_window_secs: self.config.max_onetime_window_secs,
-                authorization_timeout_ms: self.config.authorization_timeout_ms,
-            },
-            features: ContextFeatures {
-                direct_exec_checkpoint: crate::execution::trace_available(),
-                host_file_capabilities: crate::execution::trace_available(),
-                tty_modes: vec!["stdio".into()],
-                stdin_policies: vec!["null".into(), "sha256".into()],
-                grant_modes: vec!["one_time".into()],
-            },
-        })?);
-        let mut context_workers = crate::context::ContextWorkers::new(public_context)?;
+        let mut context_workers = crate::context::ContextWorkers::new(self.public_context)?;
         let budget = SnapshotBudget::default();
         let signals = self.signals;
         crate::startup::CgroupLayout::register_subreaper()?;
@@ -2051,6 +2036,16 @@ fn register(
     Ok(())
 }
 
+fn build_public_context(
+    config: &DaemonConfig,
+    host_id: &str,
+    host_bundles: Vec<sigrund_core::host::BindingBundle>,
+) -> io::Result<sigrund_core::protocol::PublicContext> {
+    config
+        .public_context(host_id, host_bundles, crate::execution::trace_available())
+        .map_err(|e| invalid(e.to_string()))
+}
+
 #[cfg(test)]
 mod approval_tests {
     use super::*;
@@ -2060,6 +2055,50 @@ mod approval_tests {
         warrant::{Csr, CsrIdentity, SnapshotDigests},
     };
     use std::{io::Read, os::unix::net::UnixStream};
+
+    #[test]
+    fn public_context_sorts_executable_roots_when_path_and_string_order_differ() {
+        use sigrund_core::host::{ObjectIdentity, Record};
+        use std::path::PathBuf;
+
+        let mut config = DaemonConfig::from_toml(
+            include_str!("../../../config/sigrund.toml.example")
+                .replace(
+                    "<strict-padded-base64-32-byte-ed25519-key>",
+                    &STANDARD.encode([1; 32]),
+                )
+                .as_bytes(),
+        )
+        .unwrap();
+        config.csr_allowed_executable_dirs =
+            vec![PathBuf::from("/opt/app/bin"), PathBuf::from("/opt/app-v1")];
+        config.validate().unwrap();
+
+        let mut bundle = sigrund_core::host::BindingBundle::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/v3-host/bundle.json"
+        ))
+        .unwrap();
+        bundle.acquisition.executable_roots.clear();
+        for (idx, path) in config.csr_allowed_executable_dirs.iter().enumerate() {
+            bundle.acquisition.executable_roots.insert(
+                path.to_str().unwrap().to_owned(),
+                ObjectIdentity {
+                    device: "12".into(),
+                    inode: (42 + idx).to_string(),
+                },
+            );
+        }
+        bundle.target_binding.context_sha256 = bundle.acquisition.sha256().unwrap();
+
+        let host_id = bundle.host_id.clone();
+        let public = build_public_context(&config, &host_id, vec![bundle]).unwrap();
+        let canonical = public.canonical().unwrap();
+        let parsed = sigrund_core::protocol::PublicContext::parse(&canonical).unwrap();
+        assert_eq!(
+            parsed.csr_allowed_executable_dirs,
+            vec!["/opt/app-v1".to_owned(), "/opt/app/bin".to_owned()]
+        );
+    }
 
     #[test]
     fn approval_deadline_rejects_late_completion_even_before_timer_dispatch() {

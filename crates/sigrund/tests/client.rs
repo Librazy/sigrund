@@ -141,8 +141,64 @@ impl Fixture {
         )
         .unwrap();
         let models: Vec<String> = models.iter().map(|model| (*model).to_owned()).collect();
+        let mut roots = vec![
+            "/usr/bin".to_owned(),
+            dir.path().to_str().unwrap().to_owned(),
+        ];
+        roots.sort();
+        roots.dedup();
+        let context_roots = roots.clone();
         thread::spawn(move || {
-            if let Ok((mut socket, _)) = context.accept() {
+            use sigrund_core::{
+                host::Record,
+                namespace::{Constraints as NamespaceConstraints, Contract},
+            };
+            let mut baseline = sigrund_core::host::BindingBundle::parse(include_bytes!(
+                "../../sigrund-core/tests/fixtures/v3-host/bundle.json"
+            ))
+            .unwrap();
+            baseline.host_id = format!("sigrun-host:sha256:{}", "0".repeat(64));
+            baseline.acquisition.executable_roots.clear();
+            for root in &context_roots {
+                baseline.acquisition.executable_roots.insert(
+                    root.clone(),
+                    sigrund_core::host::ObjectIdentity {
+                        device: "12".into(),
+                        inode: "42".into(),
+                    },
+                );
+            }
+            baseline.target_binding.context_sha256 = baseline.acquisition.sha256().unwrap();
+            baseline.constraints.executable_model =
+                serde_json::from_value(serde_json::json!(&models[0])).unwrap();
+            baseline.constraints.verify_exec_stop = models[0] != "digest_memfd";
+            baseline.profile_sha256 = baseline.constraints.sha256().unwrap();
+
+            let mut cap_bundle = baseline.clone();
+            cap_bundle.constraints.profile_id = "host-cap".into();
+            cap_bundle.constraints.capabilities =
+                vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
+            cap_bundle.profile_sha256 = cap_bundle.constraints.sha256().unwrap();
+
+            let ns = NamespaceConstraints::parse(include_bytes!(
+                "../../sigrund-core/tests/fixtures/namespace/experimental-constraints.json"
+            ))
+            .unwrap();
+            let ns_sha = ns.sha256().unwrap();
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "version":"3.1",
+                "host_id":format!("sigrun-host:sha256:{}", "0".repeat(64)),
+                "policy_generation":1,
+                "executable_trust_models":models,
+                "csr_allowed_executable_dirs":context_roots,
+                "host_bundles":[baseline, cap_bundle],
+                "namespace_profiles":[{"constraints":ns,"profile_sha256":ns_sha}],
+                "limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,
+                    "max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},
+                "features":{"direct_exec_checkpoint":checkpoint,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}
+            }))
+            .unwrap();
+            while let Ok((mut socket, _)) = context.accept() {
                 socket.set_nonblocking(true).unwrap();
                 let mut reader = ControlReader::context_query();
                 wait(|| {
@@ -152,13 +208,7 @@ impl Fixture {
                         .is_some()
                 });
                 socket.set_nonblocking(false).unwrap();
-                send(&mut socket, FrameType::ServerContext, &serde_json::to_vec(&serde_json::json!({
-                    "version":"3.0", "host_id":format!("sigrun-host:sha256:{}", "0".repeat(64)), "policy_generation":1,
-                    "executable_trust_models":models,
-                    "limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,
-                        "max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},
-                    "features":{"direct_exec_checkpoint":checkpoint,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}
-                })).unwrap());
+                send(&mut socket, FrameType::ServerContext, &payload);
             }
         });
         Self {
@@ -173,7 +223,24 @@ impl Fixture {
             "../../sigrund-core/tests/fixtures/v3-host/bundle.json"
         ))
         .unwrap();
+        let mut roots = vec![
+            "/usr/bin".to_owned(),
+            self._dir.path().to_str().unwrap().to_owned(),
+        ];
+        roots.sort();
+        roots.dedup();
         bundle.host_id = format!("sigrun-host:sha256:{}", "0".repeat(64));
+        bundle.acquisition.executable_roots.clear();
+        for root in &roots {
+            bundle.acquisition.executable_roots.insert(
+                root.clone(),
+                sigrund_core::host::ObjectIdentity {
+                    device: "12".into(),
+                    inode: "42".into(),
+                },
+            );
+        }
+        bundle.target_binding.context_sha256 = bundle.acquisition.sha256().unwrap();
         bundle.constraints.executable_model =
             serde_json::from_value(serde_json::json!(model)).unwrap();
         bundle.constraints.verify_exec_stop = model != "digest_memfd";
@@ -519,6 +586,7 @@ fn client_host_fixture() {
     verify_signals_and_blocked_sink(true);
     verify_terminal();
     verify_cross_domain_binding_preserves_thin_and_refuses_local_export();
+    verify_discovery_preflight_and_capability_inheritance();
 }
 
 fn verify_cross_domain_binding_preserves_thin_and_refuses_local_export() {
@@ -600,6 +668,171 @@ fn verify_cross_domain_binding_preserves_thin_and_refuses_local_export() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn verify_discovery_preflight_and_capability_inheritance() {
+    let fixture = Fixture::new();
+    let run_discovery = |flags: &[&str]| {
+        Command::new(fixture._dir.path().join("sigrun"))
+            .arg("--socket")
+            .arg(&fixture.path)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    let listed = run_discovery(&["--list-profiles", "--json"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["host_profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        listed_json["namespace_profiles"].as_array().unwrap().len(),
+        1
+    );
+
+    let shown = run_discovery(&["--show-profile", "host-cap"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let shown_text = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown_text.contains("CAP_CHOWN"));
+    assert!(shown_text.contains("CAP_NET_BIND_SERVICE"));
+
+    let missing_profile = run_discovery(&["--show-profile", "nonexistent"]);
+    assert_eq!(missing_profile.status.code(), Some(64));
+
+    let ctx = run_discovery(&["--show-context", "--json"]);
+    assert!(ctx.status.success(), "{ctx:?}");
+    let ctx_json: serde_json::Value = serde_json::from_slice(&ctx.stdout).unwrap();
+    assert_eq!(ctx_json["version"], "3.1");
+
+    // Local preflight rejects invalid profile, scope swap, out-of-ceiling capability,
+    // out-of-root executable, and excessive explicit TTL with exit 64 before client.sock.
+    fixture.listener.set_nonblocking(true).unwrap();
+    for bad_args in [
+        vec![
+            "--target",
+            "host",
+            "--security-profile",
+            "unknown-profile",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ],
+        vec![
+            "--target",
+            "host",
+            "--security-profile",
+            "namespace-experimental-v1",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ],
+        vec![
+            "--target",
+            "host",
+            "--security-profile",
+            "host-cap",
+            "--capability",
+            "CAP_SYS_ADMIN",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ],
+        vec![
+            "--target",
+            "host",
+            "--security-profile",
+            "host-baseline",
+            "--account",
+            "root",
+            "--",
+            "/opt/disallowed/id",
+        ],
+        vec![
+            "--target",
+            "host",
+            "--security-profile",
+            "host-baseline",
+            "--ttl-secs",
+            "7200",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ],
+    ] {
+        let out = Command::new(fixture._dir.path().join("sigrun"))
+            .arg("--socket")
+            .arg(&fixture.path)
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{bad_args:?}: {out:?}");
+        assert_eq!(
+            fixture.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "preflight failure touched client.sock for {bad_args:?}"
+        );
+    }
+    fixture.listener.set_nonblocking(false).unwrap();
+
+    // Inherit profile ceiling when omitted, narrow when --capability is passed,
+    // and request [] when --no-capabilities is passed.
+    for (extra, expected_caps) in [
+        (
+            vec!["--security-profile", "host-cap"],
+            vec!["CAP_CHOWN", "CAP_NET_BIND_SERVICE"],
+        ),
+        (
+            vec![
+                "--security-profile",
+                "host-cap",
+                "--capability",
+                "CAP_CHOWN",
+            ],
+            vec!["CAP_CHOWN"],
+        ),
+        (
+            vec!["--security-profile", "host-cap", "--no-capabilities"],
+            vec![],
+        ),
+    ] {
+        let mut cmd = Command::new(fixture._dir.path().join("sigrun"));
+        cmd.arg("--socket")
+            .arg(&fixture.path)
+            .args(["--target", "host", "--target-uid", "0", "--target-gid", "0"])
+            .args(&extra)
+            .args(["--", "/usr/bin/id"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let (mut socket, _) = fixture.listener.accept().unwrap();
+        let frame = hello(&socket);
+        let parsed = ClientHello::parse_request(&frame.payload).unwrap();
+        assert_eq!(
+            parsed
+                .original_intent
+                .as_ref()
+                .unwrap()
+                .execution_context
+                .capabilities,
+            expected_caps,
+            "{extra:?}"
+        );
+        // Synthetic root inode differs from test host, so container-style domain
+        // mismatch stays quiet on stderr when --binding-bundle was not passed.
+        decide(&mut socket, "REJECTED");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(255));
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("local full preparation unavailable"),
+            "unexpected container fallback warning: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn verify_fragmentation_and_invalid_server_data() {

@@ -1236,6 +1236,21 @@ impl ReviewPages {
             }
         }
         access.push_str("\nVerified profile constraints\n");
+        if let Some(caps) = review
+            .constraints
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+        {
+            let _ = writeln!(
+                access,
+                "Capability ceiling: {}",
+                if caps.is_empty() {
+                    "none".into()
+                } else {
+                    format!("{} allowed", caps.len())
+                }
+            );
+        }
         for (key, label) in [
             ("private_mount", "Private mount"),
             ("private_cgroup", "Private cgroup"),
@@ -1614,6 +1629,7 @@ mod tests {
             assert!(access.contains("Host privilege semantics apply"));
             assert!(access.contains("Container containment is best effort"));
             assert!(pages.pages[3].contains("Requested capabilities\nNone"));
+            assert!(pages.pages[3].contains("Capability ceiling: none"));
             assert!(!access.contains("FULL HOST ROOT AUTHORITY"));
             assert!(matches!(view.handle(Key::Char(b'a')), Interaction::Prompt));
             view.resize(&pages.pages[0], Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT));

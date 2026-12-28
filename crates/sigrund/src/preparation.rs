@@ -210,7 +210,10 @@ fn capture_target(request: &mut ValidatedRequest, context: &Context) -> io::Resu
             .iter()
             .find(|p| p.profile_id == original.security_profile)
             .ok_or_else(|| fail("POLICY_VIOLATION", "unavailable security profile"))?;
-        if profile.capabilities != original.execution_context.capabilities {
+        if !sigrund_core::protocol::capabilities_within(
+            &original.execution_context.capabilities,
+            &profile.capabilities,
+        ) {
             return Err(fail("POLICY_VIOLATION", "profile capability mismatch"));
         }
         if let sigrund_core::host::Account::Numeric { uid, .. } = &original.account {
@@ -615,7 +618,10 @@ fn finish_document(request: &mut ValidatedRequest, context: &Context, gid: u32) 
         .ok_or_else(|| fail("POLICY_VIOLATION", "unavailable security profile"))?
         .clone();
     if constraints.executable_model != model
-        || constraints.capabilities != original.execution_context.capabilities
+        || !sigrund_core::protocol::capabilities_within(
+            &original.execution_context.capabilities,
+            &constraints.capabilities,
+        )
     {
         return Err(fail("POLICY_VIOLATION", "measured profile differs"));
     }
@@ -1436,6 +1442,68 @@ mod tests {
             drop(request);
             assert_eq!(fixture.budget.usage(1001), (0, 0));
         }
+    }
+    #[test]
+    fn profile_capabilities_act_as_ceiling_for_subset_requests() {
+        use sigrund_core::host::Record;
+        let mut fixture = Fixture::new();
+        let mut cap_profile = fixture.config.host_profiles[0].clone();
+        cap_profile.profile_id = "host-cap-ceiling".into();
+        cap_profile.capabilities = vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
+        let sha = cap_profile.sha256().unwrap();
+        let mut rule = fixture.config.host_rules[0].clone();
+        rule.profile_sha256 = sha;
+        let mut config = (*fixture.config).clone();
+        config.host_profiles.push(cap_profile);
+        config.host_rules.push(rule.clone());
+        fixture.config = std::sync::Arc::new(config);
+        fixture.context.signers.signers[0].allowed_capabilities = vec![
+            "CAP_CHOWN".into(),
+            "CAP_DAC_OVERRIDE".into(),
+            "CAP_NET_BIND_SERVICE".into(),
+        ];
+        fixture.context.signers.signers[0].host_rules.push(rule);
+        let program = fixture
+            .dir
+            .path()
+            .join("program")
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        for subset in [
+            vec![],
+            vec!["CAP_CHOWN".into()],
+            vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()],
+        ] {
+            let hello = crate::cli::RequestOptions {
+                target: Some("host".into()),
+                security_profile: Some("host-cap-ceiling".into()),
+                capabilities: subset.clone(),
+                ..crate::cli::RequestOptions::default()
+            }
+            .hello(std::slice::from_ref(&program), std::path::Path::new("/"))
+            .unwrap();
+            let mut request = fixture.request(hello, None);
+            prepare(&mut request, &fixture.context, &fixture.budget, 1001).unwrap();
+            let Document::Unsigned(csr) = &request.prepared.as_ref().unwrap().document else {
+                panic!("expected unsigned CSR")
+            };
+            assert_eq!(csr.warrant().execution_context.capabilities, subset);
+        }
+
+        // Capabilities allowed by signer but outside the profile ceiling must still fail.
+        let superset = crate::cli::RequestOptions {
+            target: Some("host".into()),
+            security_profile: Some("host-cap-ceiling".into()),
+            capabilities: vec!["CAP_DAC_OVERRIDE".into()],
+            ..crate::cli::RequestOptions::default()
+        }
+        .hello(&[program], std::path::Path::new("/"))
+        .unwrap();
+        let mut request = fixture.request(superset, None);
+        let err = prepare(&mut request, &fixture.context, &fixture.budget, 1001).unwrap_err();
+        assert!(err.to_string().contains("profile capability mismatch"));
     }
 }
 

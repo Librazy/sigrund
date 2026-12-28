@@ -120,9 +120,21 @@ impl DaemonArgs {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiscoveryQuery {
+    ListProfiles,
+    ShowProfile(String),
+    ShowContext,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClientArgs {
     ValidateHello(PathBuf),
     EncodeSignal(u8),
+    Discover {
+        socket: PathBuf,
+        query: DiscoveryQuery,
+        json: bool,
+    },
     Run {
         socket: PathBuf,
         command: Vec<String>,
@@ -137,6 +149,12 @@ pub enum ClientArgs {
     about = "Request a signed command with explicit credentials and security policy",
     after_help = "Arguments after -- are passed exactly, without shell evaluation or PATH lookup.\nAPPROVED confirms durable authorization; readiness and execution results follow separately."
 )]
+#[command(group(
+    clap::ArgGroup::new("discovery")
+        .args(["list_profiles", "show_profile", "show_context"])
+        .multiple(false)
+        .conflicts_with_all(["warrant", "status_fd", "auth_fail_exit_code", "request"])
+))]
 struct ClientCli {
     /// Validate a CLIENT_HELLO JSON file without connecting
     #[arg(long, value_name = "PATH", exclusive = true)]
@@ -144,6 +162,18 @@ struct ClientCli {
     /// Encode an allowed protocol signal (1, 2, 10, 12, 15)
     #[arg(long, value_name = "NUMBER", value_parser = signal, exclusive = true)]
     encode_signal: Option<u8>,
+    /// List configured host and namespace security profiles from public context
+    #[arg(long)]
+    list_profiles: bool,
+    /// Show full constraints and capability ceiling for a security profile
+    #[arg(long, value_name = "ID", value_parser = profile_identifier)]
+    show_profile: Option<String>,
+    /// Show public daemon context, limits, features, and allowed executable roots
+    #[arg(long)]
+    show_context: bool,
+    /// Format discovery output (--list-profiles, --show-profile, --show-context) as JSON
+    #[arg(long, requires = "discovery")]
+    json: bool,
     /// Submit an existing signed envelope without command construction
     #[arg(long, value_name = "PATH", value_parser = absolute_path, conflicts_with = "request")]
     warrant: Option<PathBuf>,
@@ -164,13 +194,13 @@ struct ClientCli {
 #[group(id = "request", multiple = true)]
 struct RequestCli {
     /// Execution target: host, self, registered:ID or process:DAEMON_PID
-    #[arg(long, value_name = "SELECTOR", value_parser = target, required_unless_present_any = ["warrant", "validate_hello", "encode_signal"])]
+    #[arg(long, value_name = "SELECTOR", value_parser = target, required_unless_present_any = ["warrant", "validate_hello", "encode_signal", "list_profiles", "show_profile", "show_context"])]
     target: Option<String>,
     /// Configured security profile
-    #[arg(long, value_name = "ID", required_unless_present_any = ["warrant", "validate_hello", "encode_signal"])]
+    #[arg(long, value_name = "ID", required_unless_present_any = ["warrant", "validate_hello", "encode_signal", "list_profiles", "show_profile", "show_context"])]
     security_profile: Option<String>,
     /// Destination account name, as an alternative to numeric UID/GID
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["target_uid", "target_gid", "supplementary_gid"], required_unless_present_any = ["target_uid", "warrant", "validate_hello", "encode_signal"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["target_uid", "target_gid", "supplementary_gid"], required_unless_present_any = ["target_uid", "warrant", "validate_hello", "encode_signal", "list_profiles", "show_profile", "show_context"])]
     account: Option<String>,
     /// Destination user ID
     #[arg(long, value_name = "UID", value_parser = identity, requires = "target_gid")]
@@ -181,17 +211,23 @@ struct RequestCli {
     /// Destination supplementary group ID (repeatable)
     #[arg(long, value_name = "GID", value_parser = identity)]
     supplementary_gid: Vec<u32>,
-    /// Requested capability (repeatable)
+    /// Requested capability subset (repeatable; defaults to the selected profile ceiling)
     #[arg(long, value_name = "CAP")]
     capability: Vec<String>,
-    /// Host binding bundle for full preparation
-    #[arg(long, value_name = "PATH", value_parser = absolute_path)]
+    /// Request an empty capability set instead of inheriting the profile ceiling
+    #[arg(long, conflicts_with = "capability")]
+    no_capabilities: bool,
+    /// Host binding bundle override for full preparation or offline export
+    #[arg(long, value_name = "PATH", value_parser = absolute_path, conflicts_with = "thin_only")]
     binding_bundle: Option<PathBuf>,
     /// Require host full preparation
-    #[arg(long)]
+    #[arg(long, conflicts_with = "thin_only")]
     full_only: bool,
+    /// Submit thin intent without attempting local full CSR preparation
+    #[arg(long, conflicts_with_all = ["full_only", "export_csr", "binding_bundle"])]
+    thin_only: bool,
     /// Export a host CSR; implies --full-only
-    #[arg(long, value_name = "PATH", value_parser = absolute_path)]
+    #[arg(long, value_name = "PATH", value_parser = absolute_path, conflicts_with = "thin_only")]
     export_csr: Option<PathBuf>,
     /// Destination working directory (default: current directory)
     #[arg(long, value_name = "PATH", value_parser = absolute_path)]
@@ -205,11 +241,11 @@ struct RequestCli {
     /// Null input or digest-bound finite input
     #[arg(long, default_value = "null", value_parser = ["null", "sha256"])]
     stdin: String,
-    /// Requested authorization lifetime in seconds
-    #[arg(long, default_value = "900", value_name = "SECONDS", value_parser = ttl)]
-    ttl_secs: u64,
+    /// Requested authorization lifetime in seconds [default: 900, clamped to daemon ceiling]
+    #[arg(long, value_name = "SECONDS", value_parser = ttl)]
+    ttl_secs: Option<u64>,
     /// Absolute executable path followed by its arguments
-    #[arg(last = true, num_args = 1.., value_name = "COMMAND", required_unless_present_any = ["warrant", "validate_hello", "encode_signal"])]
+    #[arg(last = true, num_args = 1.., value_name = "COMMAND", required_unless_present_any = ["warrant", "validate_hello", "encode_signal", "list_profiles", "show_profile", "show_context"])]
     command: Vec<String>,
 }
 
@@ -234,7 +270,31 @@ impl ClientArgs {
         if let Some(signal) = cli.encode_signal {
             return Ok(Self::EncodeSignal(signal));
         }
+        if cli.list_profiles {
+            return Ok(Self::Discover {
+                socket: cli.socket,
+                query: DiscoveryQuery::ListProfiles,
+                json: cli.json,
+            });
+        }
+        if let Some(id) = cli.show_profile {
+            return Ok(Self::Discover {
+                socket: cli.socket,
+                query: DiscoveryQuery::ShowProfile(id),
+                json: cli.json,
+            });
+        }
+        if cli.show_context {
+            return Ok(Self::Discover {
+                socket: cli.socket,
+                query: DiscoveryQuery::ShowContext,
+                json: cli.json,
+            });
+        }
         let request = cli.request;
+        let inherit_profile_capabilities =
+            request.capability.is_empty() && !request.no_capabilities;
+        let explicit_ttl = request.ttl_secs.is_some();
         let mut options = RequestOptions {
             target: request.target,
             security_profile: request.security_profile,
@@ -242,15 +302,18 @@ impl ClientArgs {
             binding_bundle: request.binding_bundle,
             warrant: cli.warrant,
             full_only: request.full_only || request.export_csr.is_some(),
+            thin_only: request.thin_only,
             export_csr: request.export_csr,
             target_uid: request.target_uid.unwrap_or(0),
             target_gid: request.target_gid.unwrap_or(0),
             supplementary_gids: request.supplementary_gid,
             capabilities: request.capability,
+            inherit_profile_capabilities,
             cwd: request.cwd,
             umask: request.umask,
             stdin_policy: request.stdin,
-            ttl_secs: request.ttl_secs,
+            ttl_secs: request.ttl_secs.unwrap_or(900),
+            explicit_ttl,
             status_fd: cli.status_fd,
             auth_fail_exit_code: cli.auth_fail_exit_code,
             ..RequestOptions::default()
@@ -304,16 +367,19 @@ pub struct RequestOptions {
     pub binding_bundle: Option<PathBuf>,
     pub warrant: Option<PathBuf>,
     pub full_only: bool,
+    pub thin_only: bool,
     pub export_csr: Option<PathBuf>,
     pub target_uid: u32,
     pub target_gid: u32,
     pub supplementary_gids: Vec<u32>,
     pub capabilities: Vec<String>,
+    pub inherit_profile_capabilities: bool,
     pub cwd: Option<PathBuf>,
     pub env_exact: BTreeMap<String, String>,
     pub umask: u32,
     pub stdin_policy: String,
     pub ttl_secs: u64,
+    pub explicit_ttl: bool,
     pub status_fd: Option<i32>,
     pub auth_fail_exit_code: u8,
 }
@@ -326,11 +392,13 @@ impl Default for RequestOptions {
             binding_bundle: None,
             warrant: None,
             full_only: false,
+            thin_only: false,
             export_csr: None,
             target_uid: 0,
             target_gid: 0,
             supplementary_gids: vec![],
             capabilities: vec![],
+            inherit_profile_capabilities: false,
             cwd: None,
             env_exact: BTreeMap::from([
                 ("LANG".into(), "C.UTF-8".into()),
@@ -339,6 +407,7 @@ impl Default for RequestOptions {
             umask: 0o77,
             stdin_policy: "null".into(),
             ttl_secs: 900,
+            explicit_ttl: false,
             status_fd: None,
             auth_fail_exit_code: 255,
         }
@@ -357,6 +426,38 @@ impl RequestOptions {
             .unwrap_or(current)
             .to_str()
             .ok_or_else(|| invalid("cwd is not UTF-8"))?;
+        if let Some(ch) = cwd
+            .chars()
+            .find(|c| sigrund_core::json::is_forbidden_character(*c))
+        {
+            return Err(invalid(&format!(
+                "working directory contains forbidden control or BiDi character U+{:04X}",
+                ch as u32
+            )));
+        }
+        for (index, arg) in command.iter().enumerate() {
+            if let Some(ch) = arg
+                .chars()
+                .find(|c| sigrund_core::json::is_forbidden_character(*c))
+            {
+                return Err(invalid(&format!(
+                    "command argument argv[{index}] contains forbidden control or BiDi character U+{:04X}; use single-line arguments or pass scripts via --stdin sha256",
+                    ch as u32
+                )));
+            }
+        }
+        for (name, value) in &self.env_exact {
+            if let Some(ch) = name
+                .chars()
+                .chain(value.chars())
+                .find(|c| sigrund_core::json::is_forbidden_character(*c))
+            {
+                return Err(invalid(&format!(
+                    "environment entry {name} contains forbidden control or BiDi character U+{:04X}",
+                    ch as u32
+                )));
+            }
+        }
         let mut hello = ClientHello {
             original_intent: None,
             csr_payload: None,
@@ -491,6 +592,10 @@ impl ApprovalArgs {
 pub fn absolute_path(value: &str) -> Result<PathBuf> {
     crate::linux::validate_absolute_path(std::path::Path::new(value))
         .map_err(|_| invalid("path must be canonical absolute text and NUL-free"))?;
+    Ok(value.into())
+}
+fn profile_identifier(value: &str) -> Result<String> {
+    sigrund_core::host::identifier(value).map_err(|_| invalid("invalid security profile ID"))?;
     Ok(value.into())
 }
 fn target(value: &str) -> Result<String> {

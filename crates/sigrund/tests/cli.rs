@@ -117,6 +117,7 @@ fn mvp_command_forms_capture_socket_overrides_and_command_arguments() {
             options: Box::new(RequestOptions {
                 target: Some("host".into()),
                 security_profile: Some("host-baseline".into()),
+                inherit_profile_capabilities: true,
                 ..RequestOptions::default()
             })
         }

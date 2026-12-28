@@ -44,6 +44,24 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if let ClientArgs::Discover {
+        socket,
+        query,
+        json,
+    } = command
+    {
+        return match sigrund::client::discover(&socket, &query, json) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("sigrun: {error}");
+                ExitCode::from(if error.kind() == std::io::ErrorKind::InvalidInput {
+                    64
+                } else {
+                    254
+                })
+            }
+        };
+    }
     let ClientArgs::Run {
         socket,
         command,

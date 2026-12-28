@@ -164,7 +164,10 @@ pub(crate) fn prepare(
         registry.lease(&original.target, request.requester_uid, true)?
     };
     if original.security_profile != lease.constraints().profile_id
-        || original.execution_context.capabilities != lease.constraints().capabilities
+        || !sigrund_core::protocol::capabilities_within(
+            &original.execution_context.capabilities,
+            &lease.constraints().capabilities,
+        )
     {
         return Err(invalid("requested profile differs from target owner"));
     }
@@ -418,7 +421,10 @@ fn check_scoped_policy(
             .allowed_requester_uids
             .contains(&request.requester_uid)
         || intent.security_profile != constraints.profile_id
-        || intent.execution_context.capabilities != constraints.capabilities
+        || !sigrund_core::protocol::capabilities_within(
+            &intent.execution_context.capabilities,
+            &constraints.capabilities,
+        )
         || !intent
             .execution_context
             .capabilities

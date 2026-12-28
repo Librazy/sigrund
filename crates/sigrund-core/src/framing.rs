@@ -41,7 +41,7 @@ pub fn max_payload(frame: FrameType) -> usize {
         FrameType::ClientWinsize => 128,
         FrameType::ServerExecResult | FrameType::ServerExecReady => 1024,
         FrameType::ClientContextQuery => 64,
-        FrameType::ServerContext => 16384,
+        FrameType::ServerContext => 262_144,
     }
 }
 

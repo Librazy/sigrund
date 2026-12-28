@@ -71,16 +71,21 @@ sigrund-approve --socket /run/sigrund/approve.sock --tty /dev/tty \
   --identity /root/.ssh/id_ed25519 --epoch-file /var/lib/sigrund/host-epoch.json
 ```
 
-In the **requester's terminal**, request a command allowed by policy:
+In the **requester's terminal**, inspect available profiles and request a command
+allowed by policy:
 
 ```sh
+sigrun --socket /run/sigrund/client.sock --list-profiles
 sigrun --socket /run/sigrund/client.sock --target host \
   --security-profile host-baseline --target-uid 0 --target-gid 0 --cwd / \
   --status-fd 3 -- /usr/bin/id -u 3>request.status.jsonl
 ```
 
 Review every displayed field and enter `yes` on root's terminal. Arguments are
-exact values without shell evaluation or PATH lookup. Stdin defaults to null;
+exact values without shell evaluation or PATH lookup. Profile capabilities act as
+a ceiling: omitting `--capability` inherits the selected profile's capabilities,
+passing `--capability CAP` narrows the request to a subset, and
+`--no-capabilities` requests an empty capability set. Stdin defaults to null;
 `--stdin sha256` binds finite redirected or piped input. `APPROVED` means durable
 authorization; readiness and exit status follow separately. Namespace requests
 use `--target registered:ID` or `--target self` with an explicitly configured
@@ -92,7 +97,9 @@ supports direct execution from qualified administrator-maintained OverlayFS stor
 
 The TUI reviews one live request at a time. The
 [User-Friendly Approval Process epic](docs/USER_FRIENDLY_APPROVAL_PROCESS.md)
-tracks planned concurrent requests, shared approval and desktop integration.
+tracks planned concurrent requests, shared approval and desktop integration, and
+the [Ergonomics Roadmap](docs/ERGONOMICS_ROADMAP.md) tracks discovery, policy
+authoring and diagnostic improvements across requesters, mandators and admins.
 
 ## Security and scope
 

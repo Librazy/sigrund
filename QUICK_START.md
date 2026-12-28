@@ -122,16 +122,20 @@ The signing view prints the full executable and signer before the OpenSSH prompt
 These fields and signing diagnostics remain in the terminal’s scrollback. “Decision sent” means the client
 wrote its response to the socket. Check the requester's terminal for the result.
 
-In the **requester's terminal**, run:
+In the **requester's terminal**, inspect configured profiles or run a command:
 
 ```sh
+sigrun --socket /run/sigrund/client.sock --list-profiles
 sigrun --socket /run/sigrund/client.sock --target host \
   --security-profile host-baseline --target-uid 0 --target-gid 0 --cwd / \
   -- /usr/bin/id -u
 ```
 
 Review every displayed field in the root terminal and enter `yes`. Expect output
-`0` and exit status `0`. Stdin defaults to null; `--stdin sha256` binds finite
+`0` and exit status `0`. Use `--show-profile <ID>` or `--show-context` (with
+optional `--json`) to inspect profile capability ceilings and daemon limits.
+Omitting `--capability` inherits the selected profile's capabilities; passing
+`--capability` narrows to a subset, and `--no-capabilities` requests none. Stdin defaults to null; `--stdin sha256` binds finite
 redirected or piped input. Commands and arguments are exact, without shell
 expansion or PATH lookup. Approving an interpreter delegates its programmable
 authority; see [interpreter guidance](docs/PRIVILEGED_INTERPRETERS.md).
@@ -264,8 +268,10 @@ The requester still uses `registered:container-b`.
 ## 5. Stop, recover and diagnose
 
 `APPROVED` records durable authorization; readiness and exit follow separately.
-Authorization failures normally disclose only `TIMEOUT`. An explicit refusal of
-a validated full host CSR returns `REJECTED`. Check private daemon logs as root:
+On the host, `sigrun --target host` automatically prepares a full host CSR from
+public context, so an explicit operator refusal returns `REJECTED`. Thin requests
+(such as container callers, unreadable target binaries, or `--thin-only`) and
+internal policy failures disclose only `TIMEOUT`. Check private daemon logs as root:
 
 ```sh
 systemctl status sigrund.service
