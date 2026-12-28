@@ -928,7 +928,7 @@ pub struct ForegroundDaemon {
     context_listener: BoundSocket,
     _resources: StartupResources,
     host_target: Arc<crate::host_target::HostTarget>,
-    host_bundles: Vec<sigrund_core::host::BindingBundle>,
+    public_context: Arc<Vec<u8>>,
     _epoch_owner: Arc<crate::host_registry::EpochOwner>,
     _target_registry: Option<Arc<crate::target_registry::TargetRegistry>>,
     management: Option<crate::target_management::Management>,
@@ -1115,8 +1115,14 @@ impl ForegroundDaemon {
             .iter()
             .map(|profile| host_target.bundle(resources.host_id.clone(), profile.clone()))
             .collect::<io::Result<Vec<_>>>()?;
+        use sigrund_core::host::Record;
+        let public_context = Arc::new(
+            build_public_context(&config, &resources.host_id, bundles.clone())?
+                .canonical()
+                .map_err(|e| invalid(e.to_string()))?,
+        );
         let epoch_owner =
-            crate::host_registry::EpochOwner::publish(&resources.state_directory, bundles.clone())?;
+            crate::host_registry::EpochOwner::publish(&resources.state_directory, bundles)?;
         let target_registry = if config.namespace_profiles.is_empty() {
             None
         } else {
@@ -1164,7 +1170,7 @@ impl ForegroundDaemon {
             approval,
             _resources: resources,
             host_target,
-            host_bundles: bundles,
+            public_context,
             _epoch_owner: epoch_owner,
             _target_registry: target_registry,
             management,
@@ -1189,10 +1195,7 @@ impl ForegroundDaemon {
             host_id: self._resources.host_id.clone(),
             signers: self._signers.clone(),
         });
-        use sigrund_core::host::Record;
-        let public = build_public_context(&self.config, &context.host_id, self.host_bundles)?;
-        let public_context = Arc::new(public.canonical().map_err(|e| invalid(e.to_string()))?);
-        let mut context_workers = crate::context::ContextWorkers::new(public_context)?;
+        let mut context_workers = crate::context::ContextWorkers::new(self.public_context)?;
         let budget = SnapshotBudget::default();
         let signals = self.signals;
         crate::startup::CgroupLayout::register_subreaper()?;
@@ -2038,59 +2041,9 @@ fn build_public_context(
     host_id: &str,
     host_bundles: Vec<sigrund_core::host::BindingBundle>,
 ) -> io::Result<sigrund_core::protocol::PublicContext> {
-    use sigrund_core::{
-        namespace::Contract,
-        protocol::{ContextFeatures, ContextLimits, PublicContext, PublicNamespaceProfile},
-    };
-    let mut csr_allowed_executable_dirs = config
-        .csr_allowed_executable_dirs
-        .iter()
-        .map(|path| {
-            path.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| invalid("non-UTF-8 executable root"))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    // `DaemonConfig` validates `PathBuf`s in path-component order (where
-    // `/opt/app/bin` precedes `/opt/app-v1`), whereas `PublicContext` and
-    // `BTreeMap<String, _>` keys in `Acquisition::executable_roots` use UTF-8
-    // byte order.
-    csr_allowed_executable_dirs.sort();
-    let namespace_profiles = config
-        .namespace_profiles
-        .iter()
-        .map(|constraints| {
-            Ok(PublicNamespaceProfile {
-                constraints: constraints.clone(),
-                profile_sha256: constraints.sha256().map_err(|e| invalid(e.to_string()))?,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    Ok(PublicContext {
-        version: "3.1".into(),
-        host_id: host_id.to_owned(),
-        policy_generation: 1,
-        executable_trust_models: config.executable_trust_models.clone(),
-        csr_allowed_executable_dirs,
-        host_bundles,
-        namespace_profiles,
-        limits: ContextLimits {
-            max_executable_bytes: config.max_executable_bytes,
-            max_direct_digest_bytes: config.max_direct_digest_bytes,
-            direct_digest_timeout_ms: config.direct_digest_timeout_ms,
-            max_stdin_bytes: config.max_stdin_bytes,
-            max_ttl_secs: config.max_ttl_secs,
-            max_onetime_window_secs: config.max_onetime_window_secs,
-            authorization_timeout_ms: config.authorization_timeout_ms,
-        },
-        features: ContextFeatures {
-            direct_exec_checkpoint: crate::execution::trace_available(),
-            host_file_capabilities: crate::execution::trace_available(),
-            tty_modes: vec!["stdio".into()],
-            stdin_policies: vec!["null".into(), "sha256".into()],
-            grant_modes: vec!["one_time".into()],
-        },
-    })
+    config
+        .public_context(host_id, host_bundles, crate::execution::trace_available())
+        .map_err(|e| invalid(e.to_string()))
 }
 
 #[cfg(test)]

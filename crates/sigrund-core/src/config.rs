@@ -773,10 +773,11 @@ impl DaemonConfig {
             }
         }
         if self.csr_allowed_executable_dirs.is_empty()
+            || self.csr_allowed_executable_dirs.len() > 64
             || self
                 .csr_allowed_executable_dirs
                 .iter()
-                .any(|p| !safe_root_path(p))
+                .any(|p| !safe_root_path(p) || p.as_os_str().len() > 4096)
             || self
                 .csr_allowed_executable_dirs
                 .windows(2)
@@ -876,6 +877,154 @@ impl DaemonConfig {
         {
             return Err(CoreError::Config("duplicate executable root".into()));
         }
+        self.validate_public_context_budget()?;
+        Ok(())
+    }
+
+    pub fn public_context(
+        &self,
+        host_id: &str,
+        host_bundles: Vec<crate::host::BindingBundle>,
+        trace_available: bool,
+    ) -> Result<crate::protocol::PublicContext> {
+        use crate::{
+            namespace::Contract,
+            protocol::{ContextFeatures, ContextLimits, PublicContext, PublicNamespaceProfile},
+        };
+        let mut csr_allowed_executable_dirs = self
+            .csr_allowed_executable_dirs
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| CoreError::Config("non-UTF-8 executable root".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // `DaemonConfig` validates `PathBuf`s in path-component order (where
+        // `/opt/app/bin` precedes `/opt/app-v1`), whereas `PublicContext` and
+        // `BTreeMap<String, _>` keys in `Acquisition::executable_roots` use
+        // UTF-8 byte order.
+        csr_allowed_executable_dirs.sort();
+        let namespace_profiles = self
+            .namespace_profiles
+            .iter()
+            .map(|constraints| {
+                Ok(PublicNamespaceProfile {
+                    constraints: constraints.clone(),
+                    profile_sha256: constraints.sha256()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PublicContext {
+            version: "3.1".into(),
+            host_id: host_id.to_owned(),
+            policy_generation: 1,
+            executable_trust_models: self.executable_trust_models.clone(),
+            csr_allowed_executable_dirs,
+            host_bundles,
+            namespace_profiles,
+            limits: ContextLimits {
+                max_executable_bytes: self.max_executable_bytes,
+                max_direct_digest_bytes: self.max_direct_digest_bytes,
+                direct_digest_timeout_ms: self.direct_digest_timeout_ms,
+                max_stdin_bytes: self.max_stdin_bytes,
+                max_ttl_secs: self.max_ttl_secs,
+                max_onetime_window_secs: self.max_onetime_window_secs,
+                authorization_timeout_ms: self.authorization_timeout_ms,
+            },
+            features: ContextFeatures {
+                direct_exec_checkpoint: trace_available,
+                host_file_capabilities: trace_available,
+                tty_modes: vec!["stdio".into()],
+                stdin_policies: vec!["null".into(), "sha256".into()],
+                grant_modes: vec!["one_time".into()],
+            },
+        })
+    }
+
+    fn validate_public_context_budget(&self) -> Result<()> {
+        use crate::host::{
+            Acquisition, BindingBundle, MapExtent, ObjectIdentity, Record, TargetBinding,
+        };
+        use std::collections::BTreeMap;
+
+        const WORST_CASE_UUID: &str = "0192d8f4-0000-7000-8000-000000000001";
+        let host_id = format!("sigrun-host:sha256:{}", "0".repeat(64));
+        let max_id = ObjectIdentity {
+            device: u64::MAX.to_string(),
+            inode: u64::MAX.to_string(),
+        };
+        let mut executable_roots = BTreeMap::new();
+        for path in &self.csr_allowed_executable_dirs {
+            let text = path
+                .to_str()
+                .ok_or_else(|| CoreError::Config("non-UTF-8 executable root".into()))?;
+            executable_roots.insert(text.to_owned(), max_id.clone());
+        }
+        let mut namespaces = BTreeMap::new();
+        for name in ["cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"] {
+            namespaces.insert(name.to_owned(), max_id.clone());
+        }
+        let acquisition = Acquisition {
+            schema: "sigrund.host-acquisition.v1".into(),
+            daemon_epoch: WORST_CASE_UUID.into(),
+            instance_id: WORST_CASE_UUID.into(),
+            boot_id: WORST_CASE_UUID.into(),
+            root: max_id,
+            executable_roots,
+            namespaces,
+            uid_map: vec![MapExtent {
+                inside: 0,
+                outside: 0,
+                length: u64::from(u32::MAX),
+            }],
+            gid_map: vec![MapExtent {
+                inside: 0,
+                outside: 0,
+                length: u64::from(u32::MAX),
+            }],
+            setgroups: "allow".into(),
+        };
+        let context_sha256 = acquisition.sha256().map_err(|e| {
+            CoreError::Config(format!("public context acquisition exceeds bounds: {e}"))
+        })?;
+        const MAX_JCS_U64: u64 = (1u64 << 53) - 1;
+        let composefs_mounts = if self.digest_direct.allow_admin_trusted_composefs {
+            vec![MAX_JCS_U64]
+        } else {
+            Vec::new()
+        };
+        let mut host_bundles = Vec::with_capacity(self.host_profiles.len());
+        for profile in &self.host_profiles {
+            let profile_sha256 = profile
+                .sha256()
+                .map_err(|e| CoreError::Config(format!("host profile exceeds bounds: {e}")))?;
+            let bundle = BindingBundle {
+                admin_trusted_composefs_mounts: composefs_mounts.clone(),
+                schema: "sigrund.host-binding-bundle.v1".into(),
+                host_id: host_id.clone(),
+                target_binding: TargetBinding {
+                    kind: "host".into(),
+                    daemon_epoch: WORST_CASE_UUID.into(),
+                    instance_id: WORST_CASE_UUID.into(),
+                    description: "Host execution environment".into(),
+                    context_sha256: context_sha256.clone(),
+                },
+                acquisition: acquisition.clone(),
+                profile_sha256,
+                constraints: profile.clone(),
+            };
+            bundle.canonical().map_err(|e| {
+                CoreError::Config(format!("host binding bundle exceeds bounds: {e}"))
+            })?;
+            host_bundles.push(bundle);
+        }
+        // `false` serializes as 5 bytes ("false") vs 4 bytes ("true"), giving
+        // the strict worst-case canonical byte length for `PublicContext`.
+        let public = self.public_context(&host_id, host_bundles, false)?;
+        public
+            .canonical()
+            .map_err(|e| CoreError::Config(format!("public context exceeds wire bounds: {e}")))?;
         Ok(())
     }
 }
@@ -1359,5 +1508,48 @@ mod tests {
         assert_eq!(old.config.max_active_hooks_global, 8);
         assert_eq!(new.number, 2);
         assert_eq!(new.config.max_active_hooks_global, 2);
+    }
+
+    #[test]
+    fn rejects_configurations_whose_public_context_exceeds_wire_bounds() {
+        use crate::host::Record;
+
+        // 1. More than 64 executable roots is rejected upfront.
+        let mut too_many_roots = valid();
+        too_many_roots.csr_allowed_executable_dirs = (0..65)
+            .map(|i| PathBuf::from(format!("/opt/root-{i:03}")))
+            .collect();
+        assert!(too_many_roots.validate().is_err());
+
+        // 2. Multi-profile deployment within the 256 KiB public context cap passes.
+        let mut within_bounds = valid();
+        let base_profile = within_bounds.host_profiles[0].clone();
+        within_bounds.host_profiles = (0..16)
+            .map(|i| {
+                let mut profile = base_profile.clone();
+                profile.profile_id = format!("host-profile-{i:02}");
+                profile
+            })
+            .collect();
+        within_bounds.host_rules[0].profile_sha256 =
+            within_bounds.host_profiles[0].sha256().unwrap();
+        within_bounds.csr_allowed_executable_dirs = (0..16)
+            .map(|i| PathBuf::from(format!("/opt/service-{i:02}/bin")))
+            .collect();
+        within_bounds.validate().unwrap();
+
+        // 3. 16 host profiles * 64 ~280-byte roots keeps each individual bundle
+        // under 64 KiB (~22 KiB), but the combined `PublicContext` (~360 KiB)
+        // exceeds the 256 KiB wire ceiling and must fail `DaemonConfig::validate`.
+        let mut oversized = within_bounds.clone();
+        let prefix = "a".repeat(260);
+        oversized.csr_allowed_executable_dirs = (0..64)
+            .map(|i| PathBuf::from(format!("/opt/{prefix}/root-{i:02}")))
+            .collect();
+        let err = oversized.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("public context exceeds wire bounds"),
+            "unexpected error: {err}"
+        );
     }
 }
