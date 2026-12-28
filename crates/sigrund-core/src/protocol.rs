@@ -560,6 +560,14 @@ fn sorted_unique<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
+pub fn capabilities_within(requested: &[String], ceiling: &[String]) -> bool {
+    sorted_unique(requested)
+        && sorted_unique(ceiling)
+        && requested
+            .iter()
+            .all(|cap| ceiling.binary_search(cap).is_ok())
+}
+
 fn valid_env_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 || !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_')

@@ -221,7 +221,10 @@ impl Warrant {
         c.validate_execution_uid(self.execution_context.target_uid)?;
         if self.host_id != bundle.host_id
             || self.execution_binding()? != bundle.binding()?
-            || self.execution_context.capabilities != c.capabilities
+            || !crate::protocol::capabilities_within(
+                &self.execution_context.capabilities,
+                &c.capabilities,
+            )
             || self.command.executable_trust.as_ref().map(|t| t.model()) != Some(c.executable_model)
         {
             return Err(invalid("approval bundle differs from warrant"));

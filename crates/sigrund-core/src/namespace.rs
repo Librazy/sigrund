@@ -942,7 +942,10 @@ impl ProcessReview {
             || w.request_origin != "daemon_expanded_thin"
             || w.approval_exec_id.as_deref() != Some(&self.exec_id)
             || w.execution_binding()? != self.binding()?
-            || w.execution_context.capabilities != self.constraints.capabilities
+            || !crate::protocol::capabilities_within(
+                &w.execution_context.capabilities,
+                &self.constraints.capabilities,
+            )
             || w.command
                 .executable_trust
                 .as_ref()

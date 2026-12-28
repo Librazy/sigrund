@@ -55,6 +55,7 @@ pub struct PreparedChild {
     gid: u32,
     mask: u32,
     capabilities: u64,
+    capability_names: Vec<String>,
     last_cap: u32,
     mountinfo: Vec<u8>,
     group_check: Vec<u32>,
@@ -87,6 +88,7 @@ struct NamespacePayload {
     cwd: String,
     argv: Vec<String>,
     envp: Vec<String>,
+    capabilities: Vec<String>,
     constraints: sigrund_core::namespace::Constraints,
     producer_guard: bool,
 }
@@ -134,7 +136,15 @@ impl NamespacePayload {
                 "launcher capability ceiling differs from kernel",
             ));
         }
-        let bits = crate::executable::capability_bits(&self.constraints.capabilities)?;
+        if !sigrund_core::protocol::capabilities_within(
+            &self.capabilities,
+            &self.constraints.capabilities,
+        ) {
+            return Err(io::Error::other(
+                "namespace launcher capabilities exceed profile ceiling",
+            ));
+        }
+        let bits = crate::executable::capability_bits(&self.capabilities)?;
         if bits.checked_shr(self.last_cap + 1).unwrap_or(0) != 0 {
             return Err(io::Error::other("unsupported kernel capability"));
         }
@@ -509,6 +519,7 @@ impl PreparedChild {
             gid: warrant.execution_context.target_gid,
             mask: warrant.execution_context.umask,
             capabilities,
+            capability_names: warrant.execution_context.capabilities.clone(),
             last_cap,
             mountinfo: vec![0; 1_048_576],
             group_check: vec![0; warrant.execution_context.supplementary_gids.len()],
@@ -622,10 +633,15 @@ impl PreparedChild {
                 .constraints
                 .validate_execution_credentials(self.uid, self.gid, &self.groups)
                 .map_err(io::Error::other)?;
+            let ceiling = crate::executable::capability_bits(&target.constraints.capabilities)?;
             if target.namespaces.len() != 8
                 || !target.constraints.executes()
-                || self.capabilities
-                    != crate::executable::capability_bits(&target.constraints.capabilities)?
+                || (self.capabilities & !ceiling) != 0
+                || crate::executable::capability_bits(&self.capability_names)? != self.capabilities
+                || !sigrund_core::protocol::capabilities_within(
+                    &self.capability_names,
+                    &target.constraints.capabilities,
+                )
             {
                 return Err(io::Error::other("unsupported namespace child profile"));
             }
@@ -681,6 +697,7 @@ impl PreparedChild {
                 cwd: self.cwd.to_str().map_err(io::Error::other)?.to_owned(),
                 argv: as_strings(&self.argv)?,
                 envp: as_strings(&self.envp)?,
+                capabilities: self.capability_names.clone(),
                 constraints: target.constraints.clone(),
                 producer_guard: crate::lsm::producer_active(),
             };
@@ -876,6 +893,7 @@ pub(crate) fn startup_probe_with_stdio(
             gid: 0,
             mask: 0o077,
             capabilities: 0,
+            capability_names: vec![],
             last_cap,
             mountinfo: vec![0; 1_048_576],
             group_check: vec![],
@@ -1192,6 +1210,7 @@ mod tests {
             cwd: "/".into(),
             argv: vec!["/usr/bin/id".into()],
             envp: vec![],
+            capabilities: vec!["CAP_CHOWN".into()],
             constraints: Constraints::parse(include_bytes!(
                 "../../sigrund-core/tests/fixtures/namespace/experimental-constraints.json"
             ))
@@ -1203,6 +1222,8 @@ mod tests {
         payload.constraints.profile_id = "namespace-admin-v1".into();
         payload.constraints.securebits = 0x2f;
         payload.constraints.capabilities = vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
+        assert_eq!(payload.validate().unwrap(), 1);
+        payload.capabilities = vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
         assert_eq!(payload.validate().unwrap(), 1 | (1 << 10));
         let bytes = serde_json::to_vec(&payload).unwrap();
         let roundtrip: NamespacePayload = serde_json::from_slice(&bytes).unwrap();
@@ -1215,7 +1236,7 @@ mod tests {
         assert!(enforcing.validate().is_err());
         enforcing.producer_guard = true;
         assert!(enforcing.validate().is_ok());
-        for mutation in 0..7 {
+        for mutation in 0..8 {
             let mut bad: NamespacePayload = serde_json::from_slice(&bytes).unwrap();
             match mutation {
                 0 => bad.enter_mask |= 1 << 6,
@@ -1225,6 +1246,7 @@ mod tests {
                 4 => bad.constraints.capabilities.push("CAP_SYS_ADMIN".into()),
                 5 => bad.last_cap += 1,
                 6 => bad.constraints.securebits = 15,
+                7 => bad.capabilities.push("CAP_DAC_OVERRIDE".into()),
                 _ => unreachable!(),
             }
             assert!(bad.validate().is_err());

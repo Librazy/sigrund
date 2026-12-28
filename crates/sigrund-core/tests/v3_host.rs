@@ -207,6 +207,32 @@ fn context_is_target_independent_and_approval_display_includes_complete_records(
     let mut changed = bundle.clone();
     changed.constraints.memory_max /= 2;
     assert!(v3::approval_evidence(&w, &changed).is_err());
+
+    // Profile capabilities act as an authority ceiling: subset requests pass,
+    // while capabilities outside the profile ceiling fail bundle verification.
+    let mut cap_bundle = bundle.clone();
+    cap_bundle.constraints.capabilities = vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
+    cap_bundle.profile_sha256 = cap_bundle.constraints.sha256().unwrap();
+    let mut subset_warrant = w.clone();
+    subset_warrant.security_constraints.profile_sha256 = cap_bundle.profile_sha256.clone();
+    subset_warrant.intent.execution_context.capabilities = vec!["CAP_CHOWN".into()];
+    subset_warrant.execution_context.capabilities = vec!["CAP_CHOWN".into()];
+    subset_warrant.execution_context.post_exec_capabilities =
+        Some(sigrund_core::executable::CapabilitySets::ordinary(
+            &subset_warrant.execution_context.capabilities,
+        ));
+    subset_warrant.intent_sha256 = subset_warrant.intent.sha256().unwrap();
+    subset_warrant.verify_bundle(&cap_bundle).unwrap();
+
+    let mut superset_warrant = subset_warrant.clone();
+    superset_warrant.intent.execution_context.capabilities = vec!["CAP_DAC_OVERRIDE".into()];
+    superset_warrant.execution_context.capabilities = vec!["CAP_DAC_OVERRIDE".into()];
+    superset_warrant.execution_context.post_exec_capabilities =
+        Some(sigrund_core::executable::CapabilitySets::ordinary(
+            &superset_warrant.execution_context.capabilities,
+        ));
+    superset_warrant.intent_sha256 = superset_warrant.intent.sha256().unwrap();
+    assert!(superset_warrant.verify_bundle(&cap_bundle).is_err());
 }
 
 #[test]

@@ -236,7 +236,8 @@ def handoff_payload(profile, version, last_cap):
     """Base launcher record shared by the installed negative handoff cases."""
     return {'version': version, 'uid': 12001, 'gid': 12001, 'groups': [], 'mask': 63,
             'last_cap': last_cap, 'enter_mask': 1, 'cwd': '/',
-            'argv': ['/unreachable'], 'envp': [], 'constraints': profile, 'producer_guard': True}
+            'argv': ['/unreachable'], 'envp': [], 'capabilities': list(profile['capabilities']),
+            'constraints': profile, 'producer_guard': True}
 
 
 def handoffs(result):

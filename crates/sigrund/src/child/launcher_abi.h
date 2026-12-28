@@ -2,7 +2,7 @@
  * The third field is the C declaration; SG_FIELD ignores Rust tokens in C. */
 #ifndef SIGRUND_LAUNCHER_ABI_H
 #define SIGRUND_LAUNCHER_ABI_H
-#define SG_PAYLOAD_VERSION 5
+#define SG_PAYLOAD_VERSION 6
 #define SG_EVENT_READY 1
 #define SG_EVENT_CHILD 2
 #define SG_EVENT_BOOTSTRAP 3
