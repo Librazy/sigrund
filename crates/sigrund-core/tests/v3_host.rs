@@ -174,15 +174,27 @@ fn thin_wire_is_strict_and_cannot_carry_resolved_evidence_or_legacy_context() {
 #[test]
 fn context_is_target_independent_and_approval_display_includes_complete_records() {
     use sigrund_core::v3::{ContextQuery, PublicContext};
-    ContextQuery::parse(br#"{"version":"3.0"}"#).unwrap();
+    ContextQuery::parse(br#"{"version":"3.1"}"#).unwrap();
     for raw in [
         br#"{"version":"2.0"}"#.as_slice(),
-        br#"{"version":"3.0","target":{"kind":"host"}}"#,
-        br#"{"version":"3.0","path":"/usr/bin/id"}"#,
+        br#"{"version":"3.0"}"#,
+        br#"{"version":"3.1","target":{"kind":"host"}}"#,
+        br#"{"version":"3.1","path":"/usr/bin/id"}"#,
     ] {
         assert!(ContextQuery::parse(raw).is_err());
     }
-    let context = json!({"version":"3.0","host_id":format!("sigrun-host:sha256:{}", "1".repeat(64)),"policy_generation":1,"executable_trust_models":["digest_memfd"],"limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,"max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},"features":{"direct_exec_checkpoint":false,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}});
+    let bundle = BindingBundle::parse(BUNDLE).unwrap();
+    let context = json!({
+        "version":"3.1",
+        "host_id":format!("sigrun-host:sha256:{}", "1".repeat(64)),
+        "policy_generation":1,
+        "executable_trust_models":["digest_memfd"],
+        "csr_allowed_executable_dirs":["/usr/bin"],
+        "host_bundles":[bundle],
+        "namespace_profiles":[],
+        "limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,"max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},
+        "features":{"direct_exec_checkpoint":false,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}
+    });
     PublicContext::parse(&serde_json::to_vec(&context).unwrap()).unwrap();
     let w = Warrant::parse_canonical(PAYLOAD).unwrap();
     let bundle = BindingBundle::parse(BUNDLE).unwrap();
@@ -329,9 +341,28 @@ fn production_hello_paths_share_wire_bytes_and_reject_the_same_substitutions() {
 }
 
 #[test]
-fn public_context_uses_one_schema_and_rejects_private_preparation_inputs() {
-    use sigrund_core::protocol::{PublicContext, parse_strict};
-    let context = json!({"version":"3.0","host_id":format!("sigrun-host:sha256:{}", "1".repeat(64)),"policy_generation":1,"executable_trust_models":["digest_memfd"],"limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,"max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},"features":{"direct_exec_checkpoint":false,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}});
+fn public_context_uses_one_schema_and_validates_published_profiles() {
+    use sigrund_core::{
+        namespace::{Constraints as NamespaceConstraints, Contract},
+        protocol::{PublicContext, parse_strict},
+    };
+    let bundle = BindingBundle::parse(BUNDLE).unwrap();
+    let ns_constraints = NamespaceConstraints::parse(include_bytes!(
+        "fixtures/namespace/experimental-constraints.json"
+    ))
+    .unwrap();
+    let ns_sha = ns_constraints.sha256().unwrap();
+    let context = json!({
+        "version":"3.1",
+        "host_id":format!("sigrun-host:sha256:{}", "1".repeat(64)),
+        "policy_generation":1,
+        "executable_trust_models":["digest_memfd"],
+        "csr_allowed_executable_dirs":["/usr/bin"],
+        "host_bundles":[bundle],
+        "namespace_profiles":[{"constraints":ns_constraints,"profile_sha256":ns_sha}],
+        "limits":{"max_executable_bytes":67108864,"max_direct_digest_bytes":268435456,"direct_digest_timeout_ms":5000,"max_stdin_bytes":16777216,"max_ttl_secs":3600,"max_onetime_window_secs":3600,"authorization_timeout_ms":120000},
+        "features":{"direct_exec_checkpoint":false,"host_file_capabilities":false,"tty_modes":["stdio"],"stdin_policies":["null","sha256"],"grant_modes":["one_time"]}
+    });
     let bytes = serde_json::to_vec(&context).unwrap();
     let production: PublicContext = parse_strict(&bytes).unwrap();
     production.validate().unwrap();
@@ -346,16 +377,26 @@ fn public_context_uses_one_schema_and_rejects_private_preparation_inputs() {
     let mut unavailable_checkpoint = context.clone();
     unavailable_checkpoint["executable_trust_models"] = json!(["ctime", "digest_memfd"]);
     PublicContext::parse(&serde_json::to_vec(&unavailable_checkpoint).unwrap()).unwrap();
-    let mut private = context.clone();
-    private["features"]["admin_trusted_composefs_mounts"] = json!([1234]);
-    assert!(parse_strict::<PublicContext>(&serde_json::to_vec(&private).unwrap()).is_err());
+    let mut unknown_field = context.clone();
+    unknown_field["features"]["unexpected_field"] = json!(true);
+    assert!(parse_strict::<PublicContext>(&serde_json::to_vec(&unknown_field).unwrap()).is_err());
     for (pointer, value) in [
+        ("/version", json!("3.0")),
+        ("/csr_allowed_executable_dirs", json!(["/other"])),
+        ("/host_bundles", json!([])),
+        (
+            "/namespace_profiles/0/profile_sha256",
+            json!("0".repeat(64)),
+        ),
         ("/limits/max_executable_bytes", json!(0)),
         ("/limits/authorization_timeout_ms", json!(999)),
         ("/features/tty_modes", json!(["pty"])),
     ] {
         let mut changed = context.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
-        assert!(PublicContext::parse(&serde_json::to_vec(&changed).unwrap()).is_err());
+        assert!(
+            PublicContext::parse(&serde_json::to_vec(&changed).unwrap()).is_err(),
+            "{pointer}"
+        );
     }
 }

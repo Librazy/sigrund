@@ -543,7 +543,7 @@ fn public_context(
     let deadline = Instant::now() + transport::FRAME_TIMEOUT;
     let mut writer = FrameWriter::control(
         FrameType::ClientContextQuery,
-        br#"{"version":"3.0"}"#,
+        br#"{"version":"3.1"}"#,
         Instant::now(),
     )?;
     while !writer.write(socket.as_raw_fd(), Instant::now())? {
@@ -583,50 +583,538 @@ fn public_context(
     sigrund_core::host::Record::validate(&result).map_err(io::Error::other)?;
     Ok(result)
 }
+pub fn discover(
+    path: &Path,
+    query: &crate::cli::DiscoveryQuery,
+    json_output: bool,
+) -> io::Result<u8> {
+    let signals = Signals::new()?;
+    let public = public_context(path, &signals)?;
+    match query {
+        crate::cli::DiscoveryQuery::ShowContext => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&public).map_err(io::Error::other)?
+                );
+            } else {
+                println!("Host ID: {}", escaped(&public.host_id));
+                println!("Context version: {}", escaped(&public.version));
+                println!("Policy generation: {}", public.policy_generation);
+                println!(
+                    "Executable trust models: {}",
+                    public
+                        .executable_trust_models
+                        .iter()
+                        .map(|m| serde_json::to_value(m)
+                            .ok()
+                            .and_then(|v| v.as_str().map(escaped))
+                            .unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!(
+                    "Allowed executable directories: {}",
+                    public
+                        .csr_allowed_executable_dirs
+                        .iter()
+                        .map(|d| escaped(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!(
+                    "Limits: authorization_timeout={}ms max_ttl={}s max_onetime_window={}s max_stdin={}B max_executable={}B",
+                    public.limits.authorization_timeout_ms,
+                    public.limits.max_ttl_secs,
+                    public.limits.max_onetime_window_secs,
+                    public.limits.max_stdin_bytes,
+                    public.limits.max_executable_bytes,
+                );
+                println!(
+                    "Host profiles ({}): {}",
+                    public.host_bundles.len(),
+                    public
+                        .host_bundles
+                        .iter()
+                        .map(|b| escaped(&b.constraints.profile_id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!(
+                    "Namespace profiles ({}): {}",
+                    public.namespace_profiles.len(),
+                    if public.namespace_profiles.is_empty() {
+                        "none".into()
+                    } else {
+                        public
+                            .namespace_profiles
+                            .iter()
+                            .map(|p| escaped(&p.constraints.profile_id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
+            }
+        }
+        crate::cli::DiscoveryQuery::ListProfiles => {
+            if json_output {
+                let host: Vec<_> = public
+                    .host_bundles
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "target": "host",
+                            "profile_id": b.constraints.profile_id,
+                            "profile_sha256": b.profile_sha256,
+                            "executable_model": b.constraints.executable_model,
+                            "capabilities": b.constraints.capabilities,
+                            "memory_max": b.constraints.memory_max,
+                            "pids_max": b.constraints.pids_max,
+                            "workload": b.constraints.workload,
+                            "custom_domain": b.constraints.custom_domain,
+                        })
+                    })
+                    .collect();
+                let namespace: Vec<_> = public
+                    .namespace_profiles
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "target": "namespace",
+                            "profile_id": p.constraints.profile_id,
+                            "profile_sha256": p.profile_sha256,
+                            "executable_model": p.constraints.executable_model,
+                            "capabilities": p.constraints.capabilities,
+                            "memory_max": p.constraints.memory_max,
+                            "pids_max": p.constraints.pids_max,
+                            "selinux": p.constraints.selinux,
+                            "custom_domain": p.constraints.custom_domain,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "host_id": public.host_id,
+                        "host_profiles": host,
+                        "namespace_profiles": namespace,
+                    }))
+                    .map_err(io::Error::other)?
+                );
+            } else {
+                println!("Host security profiles:");
+                for bundle in &public.host_bundles {
+                    let c = &bundle.constraints;
+                    let model = serde_json::to_value(c.executable_model)
+                        .ok()
+                        .and_then(|v| v.as_str().map(escaped))
+                        .unwrap_or_default();
+                    println!(
+                        "  {} (model={}, capabilities={}, memory_max={}B, pids_max={})",
+                        escaped(&c.profile_id),
+                        model,
+                        format_capability_summary(&c.capabilities),
+                        c.memory_max,
+                        c.pids_max,
+                    );
+                }
+                if !public.namespace_profiles.is_empty() {
+                    println!("Namespace security profiles:");
+                    for entry in &public.namespace_profiles {
+                        let c = &entry.constraints;
+                        let model = serde_json::to_value(c.executable_model)
+                            .ok()
+                            .and_then(|v| v.as_str().map(escaped))
+                            .unwrap_or_default();
+                        println!(
+                            "  {} (model={}, capabilities={}, memory_max={}B, pids_max={})",
+                            escaped(&c.profile_id),
+                            model,
+                            format_capability_summary(&c.capabilities),
+                            c.memory_max,
+                            c.pids_max,
+                        );
+                    }
+                }
+            }
+        }
+        crate::cli::DiscoveryQuery::ShowProfile(id) => {
+            let mut matches = Vec::new();
+            for bundle in &public.host_bundles {
+                if bundle.constraints.profile_id == *id {
+                    matches.push(serde_json::json!({
+                        "target": "host",
+                        "profile_id": bundle.constraints.profile_id,
+                        "profile_sha256": bundle.profile_sha256,
+                        "constraints": bundle.constraints,
+                    }));
+                }
+            }
+            for entry in &public.namespace_profiles {
+                if entry.constraints.profile_id == *id {
+                    matches.push(serde_json::json!({
+                        "target": "namespace",
+                        "profile_id": entry.constraints.profile_id,
+                        "profile_sha256": entry.profile_sha256,
+                        "constraints": entry.constraints,
+                    }));
+                }
+            }
+            if matches.is_empty() {
+                let mut available: Vec<_> = public
+                    .host_bundles
+                    .iter()
+                    .map(|b| format!("host:{}", escaped(&b.constraints.profile_id)))
+                    .chain(
+                        public
+                            .namespace_profiles
+                            .iter()
+                            .map(|p| format!("namespace:{}", escaped(&p.constraints.profile_id))),
+                    )
+                    .collect();
+                available.sort();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unknown security profile \"{}\" (available: {})",
+                        escaped(id),
+                        available.join(", ")
+                    ),
+                ));
+            }
+            if json_output {
+                let value = if matches.len() == 1 {
+                    matches.into_iter().next().unwrap()
+                } else {
+                    serde_json::Value::Array(matches)
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).map_err(io::Error::other)?
+                );
+            } else {
+                for (index, item) in matches.iter().enumerate() {
+                    if index > 0 {
+                        println!();
+                    }
+                    println!(
+                        "Profile: {} (target: {})",
+                        escaped(item["profile_id"].as_str().unwrap_or_default()),
+                        escaped(item["target"].as_str().unwrap_or_default())
+                    );
+                    println!(
+                        "SHA256: {}",
+                        escaped(item["profile_sha256"].as_str().unwrap_or_default())
+                    );
+                    let caps = item["constraints"]["capabilities"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    if caps.is_empty() {
+                        println!("Capabilities (0): none");
+                    } else {
+                        println!(
+                            "Capabilities ({}): {}",
+                            caps.len(),
+                            caps.iter()
+                                .filter_map(|v| v.as_str().map(escaped))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    println!(
+                        "Constraints:\n{}",
+                        serde_json::to_string_pretty(&item["constraints"])
+                            .map_err(io::Error::other)?
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn format_capability_summary(capabilities: &[String]) -> String {
+    match capabilities.len() {
+        0 => "none".into(),
+        1..=3 => capabilities
+            .iter()
+            .map(|c| escaped(c))
+            .collect::<Vec<_>>()
+            .join(","),
+        n => format!("{n} allowed"),
+    }
+}
+
+enum PreparationFailure {
+    DomainMismatch(io::Error),
+    LocalEvidence(io::Error),
+}
+impl PreparationFailure {
+    fn into_error(self) -> io::Error {
+        match self {
+            Self::DomainMismatch(error) | Self::LocalEvidence(error) => error,
+        }
+    }
+}
+
+fn resolve_and_preflight(
+    hello: &mut ClientHello,
+    options: &RequestOptions,
+    public: &sigrund_core::protocol::PublicContext,
+) -> io::Result<Option<sigrund_core::host::BindingBundle>> {
+    use sigrund_core::host::Record;
+    let usage = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let original = hello
+        .original_intent
+        .as_ref()
+        .ok_or_else(|| usage("missing original intent".into()))?
+        .clone();
+    let profile_id = &original.security_profile;
+    let roots: Vec<std::path::PathBuf> = public
+        .csr_allowed_executable_dirs
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    if sigrund_core::paths::select_root(Path::new(&original.command.executable_path), &roots)
+        .is_err()
+    {
+        return Err(usage(format!(
+            "executable \"{}\" is outside daemon allowed executable directories ({})",
+            escaped(&original.command.executable_path),
+            public
+                .csr_allowed_executable_dirs
+                .iter()
+                .map(|d| escaped(d))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let max_ttl = public
+        .limits
+        .max_ttl_secs
+        .min(public.limits.max_onetime_window_secs);
+    let effective_ttl = if options.explicit_ttl {
+        if original.policy.ttl_secs > max_ttl {
+            return Err(usage(format!(
+                "--ttl-secs {} exceeds daemon ceiling ({max_ttl}s)",
+                original.policy.ttl_secs
+            )));
+        }
+        original.policy.ttl_secs
+    } else {
+        original.policy.ttl_secs.min(max_ttl)
+    };
+
+    let (ceiling, selected_bundle) = if matches!(
+        original.target,
+        sigrund_core::host::Selector::Host {}
+    ) {
+        if let Some(bundle_path) = &options.binding_bundle {
+            let mut bytes = Vec::new();
+            File::open(bundle_path)
+                .map_err(|e| usage(format!("cannot open binding bundle: {e}")))?
+                .take(65_537)
+                .read_to_end(&mut bytes)
+                .map_err(|e| usage(format!("cannot read binding bundle: {e}")))?;
+            let bundle = sigrund_core::host::BindingBundle::parse(&bytes)
+                .map_err(|e| usage(format!("invalid binding bundle: {e}")))?;
+            if bundle.host_id != public.host_id || bundle.constraints.profile_id != *profile_id {
+                return Err(usage(
+                    "host bundle authority or profile differs from request".into(),
+                ));
+            }
+            (bundle.constraints.capabilities.clone(), Some(bundle))
+        } else if let Some(bundle) = public
+            .host_bundles
+            .iter()
+            .find(|b| b.constraints.profile_id == *profile_id)
+        {
+            (
+                bundle.constraints.capabilities.clone(),
+                Some(bundle.clone()),
+            )
+        } else {
+            let available: Vec<_> = public
+                .host_bundles
+                .iter()
+                .map(|b| escaped(&b.constraints.profile_id))
+                .collect();
+            if public
+                .namespace_profiles
+                .iter()
+                .any(|p| p.constraints.profile_id == *profile_id)
+            {
+                return Err(usage(format!(
+                    "security profile \"{}\" is a namespace profile and cannot be used with --target host (available host profiles: {})",
+                    escaped(profile_id),
+                    available.join(", ")
+                )));
+            }
+            return Err(usage(format!(
+                "unknown host security profile \"{}\" (available host profiles: {})",
+                escaped(profile_id),
+                available.join(", ")
+            )));
+        }
+    } else if let Some(entry) = public
+        .namespace_profiles
+        .iter()
+        .find(|p| p.constraints.profile_id == *profile_id)
+    {
+        let constraints = &entry.constraints;
+        if !public
+            .executable_trust_models
+            .contains(&constraints.executable_model)
+        {
+            return Err(usage(format!(
+                "namespace profile \"{}\" requires executable trust model unavailable on daemon",
+                escaped(profile_id)
+            )));
+        }
+        if matches!(
+            original.target,
+            sigrund_core::host::Selector::Process { .. }
+        ) && (constraints.is_production() || constraints.is_admin())
+        {
+            return Err(usage(
+                "production and admin namespace profiles require a registered or self target"
+                    .into(),
+            ));
+        }
+        if matches!(original.target, sigrund_core::host::Selector::Self_ {})
+            && !constraints.executes()
+        {
+            return Err(usage(
+                "--target self requires an executable namespace profile".into(),
+            ));
+        }
+        if constraints.executes() && Path::new(&original.command.cwd).starts_with("/run") {
+            return Err(usage(
+                "namespace working directory under /run would be covered by the private runtime mount"
+                    .into(),
+            ));
+        }
+        (constraints.capabilities.clone(), None)
+    } else {
+        let available = if public.namespace_profiles.is_empty() {
+            "none configured".into()
+        } else {
+            public
+                .namespace_profiles
+                .iter()
+                .map(|p| escaped(&p.constraints.profile_id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if public
+            .host_bundles
+            .iter()
+            .any(|b| b.constraints.profile_id == *profile_id)
+        {
+            return Err(usage(format!(
+                "security profile \"{}\" is a host profile and cannot be used with a namespace target (available namespace profiles: {})",
+                escaped(profile_id),
+                available
+            )));
+        }
+        return Err(usage(format!(
+            "unknown namespace security profile \"{}\" (available namespace profiles: {})",
+            escaped(profile_id),
+            available
+        )));
+    };
+
+    let resolved_capabilities = if options.inherit_profile_capabilities {
+        ceiling
+    } else {
+        if !sigrund_core::protocol::capabilities_within(
+            &original.execution_context.capabilities,
+            &ceiling,
+        ) {
+            let disallowed: Vec<_> = original
+                .execution_context
+                .capabilities
+                .iter()
+                .filter(|cap| ceiling.binary_search(cap).is_err())
+                .map(|cap| escaped(cap))
+                .collect();
+            return Err(usage(format!(
+                "requested capabilities [{}] exceed security profile \"{}\" ceiling ({})",
+                disallowed.join(", "),
+                escaped(profile_id),
+                if ceiling.is_empty() {
+                    "none".into()
+                } else {
+                    ceiling
+                        .iter()
+                        .map(|c| escaped(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            )));
+        }
+        original.execution_context.capabilities.clone()
+    };
+
+    if let Some(context) = &mut hello.requested_execution_context {
+        context.capabilities = resolved_capabilities.clone();
+    }
+    if let Some(policy) = &mut hello.requested_policy {
+        policy.ttl_secs = effective_ttl;
+    }
+    if let Some(intent) = &mut hello.original_intent {
+        intent.execution_context.capabilities = resolved_capabilities;
+        intent.policy.ttl_secs = effective_ttl;
+    }
+    hello.validate_request().map_err(|e| usage(e.to_string()))?;
+    Ok(selected_bundle)
+}
+
 fn full_csr(
     hello: &ClientHello,
     public: &sigrund_core::protocol::PublicContext,
     stdin_sha256: Option<String>,
     purpose: crate::executable::EvidencePurpose,
-    binding_path: Option<&Path>,
-) -> io::Result<Csr> {
-    use sigrund_core::host::Record;
-    let path =
-        binding_path.ok_or_else(|| transport::invalid("trusted host binding bundle required"))?;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
-    let bundle = sigrund_core::host::BindingBundle::parse(&bytes).map_err(io::Error::other)?;
-    let original = hello
-        .original_intent
-        .as_ref()
-        .ok_or_else(|| transport::invalid("missing original intent"))?;
+    bundle: sigrund_core::host::BindingBundle,
+) -> std::result::Result<Csr, PreparationFailure> {
+    let original = hello.original_intent.as_ref().ok_or_else(|| {
+        PreparationFailure::LocalEvidence(transport::invalid("missing original intent"))
+    })?;
     if bundle.host_id != public.host_id
         || bundle.constraints.profile_id != original.security_profile
-        || bundle.constraints.capabilities != original.execution_context.capabilities
+        || !sigrund_core::protocol::capabilities_within(
+            &original.execution_context.capabilities,
+            &bundle.constraints.capabilities,
+        )
     {
-        return Err(transport::invalid(
+        return Err(PreparationFailure::LocalEvidence(transport::invalid(
             "host bundle authority or profile differs",
-        ));
+        )));
     }
-    let (root, relative) = crate::host_target::preparation_root(
-        &bundle,
-        Path::new(&original.command.executable_path),
-    )?;
+    let (root, relative) =
+        crate::host_target::preparation_root(&bundle, Path::new(&original.command.executable_path))
+            .map_err(PreparationFailure::DomainMismatch)?;
     let mut hello = hello.clone();
-    let (uid, gid, groups) = crate::accounts::resolve(&original.account)?;
+    let (uid, gid, groups) =
+        crate::accounts::resolve(&original.account).map_err(PreparationFailure::LocalEvidence)?;
     hello.requested_execution_context = Some(original.execution_context.resolve(uid, gid, groups));
     let mut public = public.clone();
     if !public
         .executable_trust_models
         .contains(&bundle.constraints.executable_model)
     {
-        return Err(transport::invalid("bound executable model unavailable"));
+        return Err(PreparationFailure::LocalEvidence(transport::invalid(
+            "bound executable model unavailable",
+        )));
     }
     public.executable_trust_models = vec![bundle.constraints.executable_model];
     let intent = hello
         .intent()
-        .map_err(|e| transport::invalid(e.to_string()))?;
-    let source: File = crate::linux::openat2_file(root.as_raw_fd(), &relative)?.into();
+        .map_err(|e| PreparationFailure::LocalEvidence(transport::invalid(e.to_string())))?;
+    let source: File = crate::linux::openat2_file(root.as_raw_fd(), &relative)
+        .map_err(PreparationFailure::LocalEvidence)?
+        .into();
     let deadline =
         Instant::now() + Duration::from_millis(public.limits.direct_digest_timeout_ms.into());
     let (trust, profile) = crate::executable::client_evidence(
@@ -642,10 +1130,11 @@ fn full_csr(
                 Ok(())
             }
         },
-    )?;
+    )
+    .map_err(PreparationFailure::LocalEvidence)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io::Error::other)?
+        .map_err(|e| PreparationFailure::LocalEvidence(io::Error::other(e)))?
         .as_secs();
     Csr::from_unsigned(
         &hello,
@@ -655,7 +1144,8 @@ fn full_csr(
             host_id: public.host_id.clone(),
             requester_uid: unsafe { libc::getuid() },
             requester_gid: unsafe { libc::getgid() },
-            now: i64::try_from(now).map_err(io::Error::other)?,
+            now: i64::try_from(now)
+                .map_err(|e| PreparationFailure::LocalEvidence(io::Error::other(e)))?,
         },
         sigrund_core::warrant::SnapshotDigests {
             executable_trust: Some(trust),
@@ -668,7 +1158,7 @@ fn full_csr(
             .max_ttl_secs
             .min(public.limits.max_onetime_window_secs),
     )
-    .map_err(|e| transport::invalid(e.to_string()))
+    .map_err(|e| PreparationFailure::LocalEvidence(transport::invalid(e.to_string())))
 }
 
 pub fn run(path: &Path, command: &[String], options: &RequestOptions) -> io::Result<u8> {
@@ -743,6 +1233,11 @@ pub fn run(path: &Path, command: &[String], options: &RequestOptions) -> io::Res
     } else {
         None
     };
+    let selected_bundle = if let Some(public) = &public {
+        resolve_and_preflight(&mut hello, options, public)?
+    } else {
+        None
+    };
     let spool = if let Some(source) = stdin {
         let maximum = public
             .as_ref()
@@ -783,7 +1278,12 @@ pub fn run(path: &Path, command: &[String], options: &RequestOptions) -> io::Res
         ));
     }
     let mut thin_fallback = false;
-    if let Some(public) = public.as_ref().filter(|_| !cross_domain) {
+    if let (Some(public), Some(bundle)) = (
+        public
+            .as_ref()
+            .filter(|_| !cross_domain && !options.thin_only),
+        selected_bundle,
+    ) {
         let purpose = if options.export_csr.is_some() {
             crate::executable::EvidencePurpose::OfflineExport
         } else {
@@ -794,7 +1294,7 @@ pub fn run(path: &Path, command: &[String], options: &RequestOptions) -> io::Res
             public,
             spool.as_ref().map(|s| s.1.sha256.clone()),
             purpose,
-            options.binding_bundle.as_deref(),
+            bundle,
         ) {
             Ok(csr) => {
                 if let Some(export) = &options.export_csr {
@@ -811,12 +1311,13 @@ pub fn run(path: &Path, command: &[String], options: &RequestOptions) -> io::Res
                 hello.mode = "full_csr".into();
                 hello.csr_payload = Some(String::from_utf8(csr.as_bytes().to_vec()).expect("JCS"));
             }
-            Err(error) if options.full_only || options.export_csr.is_some() => {
+            Err(failure) if options.full_only || options.export_csr.is_some() => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("cannot prepare full CSR: {error}"),
+                    format!("cannot prepare full CSR: {}", failure.into_error()),
                 ));
             }
+            Err(PreparationFailure::DomainMismatch(_)) if options.binding_bundle.is_none() => {}
             Err(_) => thin_fallback = true,
         }
     }
@@ -1221,5 +1722,287 @@ mod signed_input_tests {
             WARRANT_PAYLOAD_TYPE,
             "application/vnd.sigrun.warrant.v3+json"
         );
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use sigrund_core::{
+        host::{BindingBundle, Record},
+        namespace::{Constraints as NamespaceConstraints, Contract},
+        protocol::{ContextFeatures, ContextLimits, PublicContext, PublicNamespaceProfile},
+    };
+
+    fn sample_context() -> PublicContext {
+        let baseline = BindingBundle::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/v3-host/bundle.json"
+        ))
+        .unwrap();
+        let mut cap = baseline.clone();
+        cap.constraints.profile_id = "host-cap".into();
+        cap.constraints.capabilities = vec!["CAP_CHOWN".into(), "CAP_NET_BIND_SERVICE".into()];
+        cap.profile_sha256 = cap.constraints.sha256().unwrap();
+
+        let ns_exp = NamespaceConstraints::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/namespace/experimental-constraints.json"
+        ))
+        .unwrap();
+        let ns_admin = NamespaceConstraints::parse(include_bytes!(
+            "../../sigrund-core/tests/fixtures/namespace/admin-constraints.json"
+        ))
+        .unwrap();
+        let ctx = PublicContext {
+            version: "3.1".into(),
+            host_id: baseline.host_id.clone(),
+            policy_generation: 1,
+            executable_trust_models: vec![sigrund_core::executable::TrustModel::DigestMemfd],
+            csr_allowed_executable_dirs: vec!["/usr/bin".into()],
+            host_bundles: vec![baseline, cap],
+            namespace_profiles: vec![
+                PublicNamespaceProfile {
+                    profile_sha256: ns_exp.sha256().unwrap(),
+                    constraints: ns_exp,
+                },
+                PublicNamespaceProfile {
+                    profile_sha256: ns_admin.sha256().unwrap(),
+                    constraints: ns_admin,
+                },
+            ],
+            limits: ContextLimits {
+                max_executable_bytes: 67_108_864,
+                max_direct_digest_bytes: 268_435_456,
+                direct_digest_timeout_ms: 5_000,
+                max_stdin_bytes: 16_777_216,
+                max_ttl_secs: 600,
+                max_onetime_window_secs: 300,
+                authorization_timeout_ms: 120_000,
+            },
+            features: ContextFeatures {
+                direct_exec_checkpoint: false,
+                host_file_capabilities: false,
+                tty_modes: vec!["stdio".into()],
+                stdin_policies: vec!["null".into(), "sha256".into()],
+                grant_modes: vec!["one_time".into()],
+            },
+        };
+        ctx.validate().unwrap();
+        ctx
+    }
+
+    #[test]
+    fn resolves_profile_capabilities_clamps_default_ttl_and_rejects_invalid_requests() {
+        let public = sample_context();
+        let run_case = |cli: &[&str]| -> io::Result<(ClientHello, Option<BindingBundle>)> {
+            let args: Vec<String> = cli.iter().map(|s| (*s).to_owned()).collect();
+            let crate::cli::ClientArgs::Run {
+                command, options, ..
+            } = crate::cli::ClientArgs::parse(&args)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+            else {
+                panic!("expected run args")
+            };
+            let mut hello = options
+                .hello(&command, Path::new("/"))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let bundle = resolve_and_preflight(&mut hello, &options, &public)?;
+            Ok((hello, bundle))
+        };
+
+        // Omitting --capability inherits the profile ceiling and clamps default 900s TTL to 300s.
+        let (inherited, bundle) = run_case(&[
+            "--target",
+            "host",
+            "--security-profile",
+            "host-cap",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ])
+        .unwrap();
+        assert_eq!(
+            inherited
+                .original_intent
+                .as_ref()
+                .unwrap()
+                .execution_context
+                .capabilities,
+            ["CAP_CHOWN", "CAP_NET_BIND_SERVICE"]
+        );
+        assert_eq!(
+            inherited.original_intent.as_ref().unwrap().policy.ttl_secs,
+            300
+        );
+        assert_eq!(bundle.unwrap().constraints.profile_id, "host-cap");
+
+        // Explicit subset narrows capabilities.
+        let (subset, _) = run_case(&[
+            "--target",
+            "host",
+            "--security-profile",
+            "host-cap",
+            "--capability",
+            "CAP_CHOWN",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ])
+        .unwrap();
+        assert_eq!(
+            subset
+                .original_intent
+                .as_ref()
+                .unwrap()
+                .execution_context
+                .capabilities,
+            ["CAP_CHOWN"]
+        );
+
+        // --no-capabilities requests [].
+        let (empty_caps, _) = run_case(&[
+            "--target",
+            "host",
+            "--security-profile",
+            "host-cap",
+            "--no-capabilities",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ])
+        .unwrap();
+        assert!(
+            empty_caps
+                .original_intent
+                .as_ref()
+                .unwrap()
+                .execution_context
+                .capabilities
+                .is_empty()
+        );
+
+        // Reject out-of-ceiling capability, scope swap, unknown profile, disallowed root,
+        // excessive explicit TTL, process:PID on admin profile, and /run cwd on namespace profile.
+        for (bad, needle) in [
+            (
+                &[
+                    "--target",
+                    "host",
+                    "--security-profile",
+                    "host-cap",
+                    "--capability",
+                    "CAP_SYS_ADMIN",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ][..],
+                "CAP_SYS_ADMIN",
+            ),
+            (
+                &[
+                    "--target",
+                    "host",
+                    "--security-profile",
+                    "namespace-experimental-v1",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "is a namespace profile",
+            ),
+            (
+                &[
+                    "--target",
+                    "self",
+                    "--security-profile",
+                    "host-baseline",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "is a host profile",
+            ),
+            (
+                &[
+                    "--target",
+                    "host",
+                    "--security-profile",
+                    "missing-profile",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "unknown host security profile",
+            ),
+            (
+                &[
+                    "--target",
+                    "host",
+                    "--security-profile",
+                    "host-baseline",
+                    "--account",
+                    "root",
+                    "--",
+                    "/opt/bin/id",
+                ],
+                "outside daemon allowed executable directories",
+            ),
+            (
+                &[
+                    "--target",
+                    "host",
+                    "--security-profile",
+                    "host-baseline",
+                    "--ttl-secs",
+                    "301",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "exceeds daemon ceiling (300s)",
+            ),
+            (
+                &[
+                    "--target",
+                    "process:1234",
+                    "--security-profile",
+                    "namespace-admin-v1",
+                    "--account",
+                    "root",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "registered or self target",
+            ),
+            (
+                &[
+                    "--target",
+                    "self",
+                    "--security-profile",
+                    "namespace-experimental-v1",
+                    "--account",
+                    "root",
+                    "--cwd",
+                    "/run/work",
+                    "--",
+                    "/usr/bin/id",
+                ],
+                "/run",
+            ),
+        ] {
+            let err = run_case(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(
+                err.to_string().contains(needle),
+                "expected {needle:?} in {err}"
+            );
+        }
     }
 }

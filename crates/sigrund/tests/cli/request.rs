@@ -220,3 +220,148 @@ fn named_account_rejects_explicit_supplementary_groups() {
     invalid.extend(args(&["--supplementary-gid", "42", "--", "/usr/bin/id"]));
     assert!(ClientArgs::parse(&invalid).is_err());
 }
+
+#[test]
+fn discovery_capability_inheritance_and_control_char_diagnostics() {
+    use sigrund::cli::DiscoveryQuery;
+    assert_eq!(
+        ClientArgs::parse(&args(&["--list-profiles"])).unwrap(),
+        ClientArgs::Discover {
+            socket: "/run/sigrund/client.sock".into(),
+            query: DiscoveryQuery::ListProfiles,
+            json: false,
+        }
+    );
+    assert_eq!(
+        ClientArgs::parse(&args(&[
+            "--socket",
+            "/tmp/custom.sock",
+            "--show-profile",
+            "host-root-v1",
+            "--json"
+        ]))
+        .unwrap(),
+        ClientArgs::Discover {
+            socket: "/tmp/custom.sock".into(),
+            query: DiscoveryQuery::ShowProfile("host-root-v1".into()),
+            json: true,
+        }
+    );
+    assert_eq!(
+        ClientArgs::parse(&args(&["--show-context"])).unwrap(),
+        ClientArgs::Discover {
+            socket: "/run/sigrund/client.sock".into(),
+            query: DiscoveryQuery::ShowContext,
+            json: false,
+        }
+    );
+    // Discovery flags cannot be mixed with each other or with execution flags; --json requires discovery.
+    for invalid in [
+        args(&[
+            "--json",
+            "--target",
+            "host",
+            "--security-profile",
+            "host-baseline",
+            "--account",
+            "root",
+            "--",
+            "/usr/bin/id",
+        ]),
+        args(&["--list-profiles", "--show-context"]),
+        args(&["--list-profiles", "--target", "host"]),
+        args(&[
+            "--target",
+            "host",
+            "--security-profile",
+            "host-root-v1",
+            "--account",
+            "root",
+            "--capability",
+            "CAP_SYS_ADMIN",
+            "--no-capabilities",
+            "--",
+            "/usr/bin/id",
+        ]),
+        args(&[
+            "--target",
+            "host",
+            "--security-profile",
+            "host-baseline",
+            "--account",
+            "root",
+            "--full-only",
+            "--thin-only",
+            "--",
+            "/usr/bin/id",
+        ]),
+    ] {
+        assert!(ClientArgs::parse(&invalid).is_err(), "{invalid:?}");
+    }
+
+    let ClientArgs::Run {
+        options: inherited, ..
+    } = ClientArgs::parse(&args(&[
+        "--target",
+        "host",
+        "--security-profile",
+        "host-root-v1",
+        "--account",
+        "root",
+        "--",
+        "/usr/bin/id",
+    ]))
+    .unwrap()
+    else {
+        panic!()
+    };
+    assert!(inherited.inherit_profile_capabilities);
+    assert!(inherited.capabilities.is_empty());
+    assert!(!inherited.explicit_ttl);
+    assert_eq!(inherited.ttl_secs, 900);
+
+    let ClientArgs::Run {
+        options: no_caps, ..
+    } = ClientArgs::parse(&args(&[
+        "--target",
+        "host",
+        "--security-profile",
+        "host-root-v1",
+        "--account",
+        "root",
+        "--no-capabilities",
+        "--thin-only",
+        "--ttl-secs",
+        "120",
+        "--",
+        "/usr/bin/id",
+    ]))
+    .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!no_caps.inherit_profile_capabilities);
+    assert!(no_caps.capabilities.is_empty());
+    assert!(no_caps.thin_only);
+    assert!(no_caps.explicit_ttl);
+    assert_eq!(no_caps.ttl_secs, 120);
+
+    let multiline_err = ClientArgs::parse(&args(&[
+        "--target",
+        "host",
+        "--security-profile",
+        "host-baseline",
+        "--account",
+        "root",
+        "--",
+        "/usr/bin/bash",
+        "-c",
+        "echo one\necho two",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        multiline_err.contains("argv[2]") && multiline_err.contains("--stdin sha256"),
+        "{multiline_err}"
+    );
+}

@@ -829,11 +829,10 @@ def operator_workflow(binaries, requester, evidence, supervisor_unit):
             (directory / (str(index) + '.terminal')).write_bytes(terminal)
             (directory / (str(index) + '.status.jsonl')).write_bytes(status_path.read_bytes())
             if answer == b'no\n':
-                assert child.returncode == 255 and events[0]['status'] == 'TIMEOUT', (terminal, events)
+                assert child.returncode == 255 and events[0]['status'] == 'REJECTED', (terminal, events)
             else:
                 assert child.returncode == 0 and exit_fields(events[-1]) == {'exit_code': 0, 'signal': None}, (terminal, events)
-                fallback = b'sigrun: local full preparation unavailable; submitting thin intent\n'
-                assert terminal == fallback + SHARED['CLIENT_PROGRESS'] + (b'0\n' if stdin_bytes is None else stdin_bytes), terminal
+                assert terminal == SHARED['CLIENT_PROGRESS'] + (b'0\n' if stdin_bytes is None else stdin_bytes), terminal
         approver.terminate()
         approver.wait(timeout=5)
         approver = None
@@ -852,7 +851,7 @@ def operator_workflow(binaries, requester, evidence, supervisor_unit):
         (directory / 'audit.jsonl').write_bytes((base / 'log/audit.jsonl').read_bytes())
         (directory / 'daemon.service').write_bytes((base / 'daemon.service').read_bytes())
         evidence.passed('operator-workflow', requester_uid=account.pw_uid, root_uid=0, service_uid=33,
-                        requester_tty=True, root_tty=True, explicit_refusal='TIMEOUT',
+                        requester_tty=True, root_tty=True, explicit_refusal='REJECTED',
                         hashed_stdin=True, packaged_and_foreground=True, group=group, daemon_pid=main_pid)
     finally:
         if child and child.poll() is None:

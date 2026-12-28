@@ -294,7 +294,7 @@ impl Contract for Acquisition {
     }
 }
 pub use crate::host::Selector;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Constraints {
     pub schema: String,
@@ -316,7 +316,7 @@ pub struct Constraints {
     pub executable_model: crate::executable::TrustModel,
     pub verify_exec_stop: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selinux {
     pub context: String,
@@ -334,7 +334,7 @@ fn present_executable_context<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Seccomp {
     None {},

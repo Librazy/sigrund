@@ -51,7 +51,7 @@ fn namespace_fixture() {
     let context_path = PathBuf::from(format!("{}.context", f.socket.display()));
     let mut context = connect(&context_path);
     context
-        .write_all(&encode_frame(FrameType::ClientContextQuery, br#"{"version":"3.0"}"#).unwrap())
+        .write_all(&encode_frame(FrameType::ClientContextQuery, br#"{"version":"3.1"}"#).unwrap())
         .unwrap();
     let mut header = [0; 5];
     context.read_exact(&mut header).unwrap();
@@ -59,7 +59,10 @@ fn namespace_fixture() {
     let mut bytes = vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
     context.read_exact(&mut bytes).unwrap();
     let public: sigrund_core::protocol::PublicContext = parse_strict(&bytes).unwrap();
-    assert_eq!(public.version, "3.0");
+    use sigrund_core::host::Record;
+    public.validate().unwrap();
+    assert_eq!(public.version, "3.1");
+    assert!(!public.host_bundles.is_empty());
     assert!(
         !String::from_utf8(bytes)
             .unwrap()
@@ -67,8 +70,9 @@ fn namespace_fixture() {
     );
     expect_closed(&mut context);
     for query in [
-        br#"{"version":"3.0","path":"/root/private"}"#.as_slice(),
-        br#"{"version":"3.0","version":"3.0"}"#,
+        br#"{"version":"3.0"}"#.as_slice(),
+        br#"{"version":"3.1","path":"/root/private"}"#,
+        br#"{"version":"3.1","version":"3.1"}"#,
     ] {
         let mut socket = connect(&context_path);
         socket

@@ -446,7 +446,7 @@ impl ClientHello {
     }
 }
 
-pub use crate::v3::{ContextFeatures, ContextQuery, PublicContext};
+pub use crate::v3::{ContextFeatures, ContextQuery, PublicContext, PublicNamespaceProfile};
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ContextLimits {
@@ -541,7 +541,7 @@ pub(crate) fn validate_unsigned_request(
     Ok(())
 }
 
-fn valid_absolute_path(path: &str, allow_root: bool) -> bool {
+pub(crate) fn valid_absolute_path(path: &str, allow_root: bool) -> bool {
     if !path.starts_with('/') {
         return false;
     }
@@ -556,7 +556,7 @@ fn valid_absolute_path(path: &str, allow_root: bool) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn sorted_unique<T: Ord>(values: &[T]) -> bool {
+pub(crate) fn sorted_unique<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
 

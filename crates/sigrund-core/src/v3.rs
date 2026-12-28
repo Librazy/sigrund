@@ -332,6 +332,8 @@ pub fn verify_ssh_signature(
     )
 }
 
+pub const MAX_PUBLIC_CONTEXT_BYTES: usize = 262_144;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextQuery {
@@ -339,7 +341,7 @@ pub struct ContextQuery {
 }
 impl Record for ContextQuery {
     fn validate(&self) -> Result<()> {
-        if self.version != "3.0" {
+        if self.version != "3.1" {
             return Err(invalid("unsupported context version"));
         }
         Ok(())
@@ -356,18 +358,45 @@ pub struct ContextFeatures {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PublicNamespaceProfile {
+    pub constraints: crate::namespace::Constraints,
+    pub profile_sha256: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicContext {
     pub version: String,
     pub host_id: String,
     pub policy_generation: u64,
     pub executable_trust_models: Vec<crate::executable::TrustModel>,
+    pub csr_allowed_executable_dirs: Vec<String>,
+    pub host_bundles: Vec<host::BindingBundle>,
+    pub namespace_profiles: Vec<PublicNamespaceProfile>,
     pub limits: crate::protocol::ContextLimits,
     pub features: ContextFeatures,
 }
 impl Record for PublicContext {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PUBLIC_CONTEXT_BYTES {
+            return Err(invalid("public context exceeds 256 KiB"));
+        }
+        crate::json::preflight(bytes, 16, 4096)?;
+        let value: Self = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        value.validate()?;
+        Ok(value)
+    }
+    fn canonical(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let bytes = crate::json::canonical_bytes(self)?;
+        if bytes.len() > MAX_PUBLIC_CONTEXT_BYTES {
+            return Err(invalid("public context exceeds 256 KiB"));
+        }
+        Ok(bytes)
+    }
     fn validate(&self) -> Result<()> {
+        use crate::namespace::Contract;
         let f = &self.features;
-        if self.version != "3.0"
+        if self.version != "3.1"
             || self.policy_generation == 0
             || !self
                 .host_id
@@ -386,6 +415,55 @@ impl Record for PublicContext {
         for (i, model) in self.executable_trust_models.iter().enumerate() {
             if self.executable_trust_models[..i].contains(model) {
                 return Err(invalid("unsupported or duplicate context trust model"));
+            }
+        }
+        if !(1..=64).contains(&self.csr_allowed_executable_dirs.len())
+            || !crate::protocol::sorted_unique(&self.csr_allowed_executable_dirs)
+            || self
+                .csr_allowed_executable_dirs
+                .iter()
+                .any(|dir| dir.len() > 4096 || !crate::protocol::valid_absolute_path(dir, false))
+        {
+            return Err(invalid("invalid public executable roots"));
+        }
+        if !(1..=16).contains(&self.host_bundles.len()) {
+            return Err(invalid("invalid public host profile bundles"));
+        }
+        for (i, bundle) in self.host_bundles.iter().enumerate() {
+            bundle.validate()?;
+            if bundle.host_id != self.host_id
+                || bundle.acquisition != self.host_bundles[0].acquisition
+                || self.host_bundles[..i]
+                    .iter()
+                    .any(|b| b.constraints.profile_id == bundle.constraints.profile_id)
+                || !self
+                    .executable_trust_models
+                    .contains(&bundle.constraints.executable_model)
+            {
+                return Err(invalid("inconsistent public host profile bundle"));
+            }
+        }
+        if !self.host_bundles[0]
+            .acquisition
+            .executable_roots
+            .keys()
+            .eq(self.csr_allowed_executable_dirs.iter())
+        {
+            return Err(invalid(
+                "public executable roots differ from host acquisition",
+            ));
+        }
+        if self.namespace_profiles.len() > 16 {
+            return Err(invalid("too many public namespace profiles"));
+        }
+        for (i, entry) in self.namespace_profiles.iter().enumerate() {
+            entry.constraints.validate()?;
+            if entry.constraints.sha256()? != entry.profile_sha256
+                || self.namespace_profiles[..i]
+                    .iter()
+                    .any(|p| p.constraints.profile_id == entry.constraints.profile_id)
+            {
+                return Err(invalid("invalid or duplicate public namespace profile"));
             }
         }
         let l = &self.limits;

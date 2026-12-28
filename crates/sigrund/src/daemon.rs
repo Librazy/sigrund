@@ -928,6 +928,7 @@ pub struct ForegroundDaemon {
     context_listener: BoundSocket,
     _resources: StartupResources,
     host_target: Arc<crate::host_target::HostTarget>,
+    host_bundles: Vec<sigrund_core::host::BindingBundle>,
     _epoch_owner: Arc<crate::host_registry::EpochOwner>,
     _target_registry: Option<Arc<crate::target_registry::TargetRegistry>>,
     management: Option<crate::target_management::Management>,
@@ -1115,7 +1116,7 @@ impl ForegroundDaemon {
             .map(|profile| host_target.bundle(resources.host_id.clone(), profile.clone()))
             .collect::<io::Result<Vec<_>>>()?;
         let epoch_owner =
-            crate::host_registry::EpochOwner::publish(&resources.state_directory, bundles)?;
+            crate::host_registry::EpochOwner::publish(&resources.state_directory, bundles.clone())?;
         let target_registry = if config.namespace_profiles.is_empty() {
             None
         } else {
@@ -1163,6 +1164,7 @@ impl ForegroundDaemon {
             approval,
             _resources: resources,
             host_target,
+            host_bundles: bundles,
             _epoch_owner: epoch_owner,
             _target_registry: target_registry,
             management,
@@ -1187,12 +1189,40 @@ impl ForegroundDaemon {
             host_id: self._resources.host_id.clone(),
             signers: self._signers.clone(),
         });
-        use sigrund_core::protocol::{ContextFeatures, ContextLimits, PublicContext};
-        let public_context = Arc::new(serde_json::to_vec(&PublicContext {
-            version: "3.0".into(),
+        use sigrund_core::{
+            host::Record,
+            namespace::Contract,
+            protocol::{ContextFeatures, ContextLimits, PublicContext, PublicNamespaceProfile},
+        };
+        let csr_allowed_executable_dirs = self
+            .config
+            .csr_allowed_executable_dirs
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("non-UTF-8 executable root"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let namespace_profiles = self
+            .config
+            .namespace_profiles
+            .iter()
+            .map(|constraints| {
+                Ok(PublicNamespaceProfile {
+                    constraints: constraints.clone(),
+                    profile_sha256: constraints.sha256().map_err(|e| invalid(e.to_string()))?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let public = PublicContext {
+            version: "3.1".into(),
             host_id: context.host_id.clone(),
             policy_generation: 1,
             executable_trust_models: self.config.executable_trust_models.clone(),
+            csr_allowed_executable_dirs,
+            host_bundles: self.host_bundles,
+            namespace_profiles,
             limits: ContextLimits {
                 max_executable_bytes: self.config.max_executable_bytes,
                 max_direct_digest_bytes: self.config.max_direct_digest_bytes,
@@ -1209,7 +1239,8 @@ impl ForegroundDaemon {
                 stdin_policies: vec!["null".into(), "sha256".into()],
                 grant_modes: vec!["one_time".into()],
             },
-        })?);
+        };
+        let public_context = Arc::new(public.canonical().map_err(|e| invalid(e.to_string()))?);
         let mut context_workers = crate::context::ContextWorkers::new(public_context)?;
         let budget = SnapshotBudget::default();
         let signals = self.signals;
